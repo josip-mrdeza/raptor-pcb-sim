@@ -97,34 +97,62 @@ pub(crate) struct ViaCsr {
 
 pub(crate) fn build_via_csr(grid: &SimGrid, temp_c: Option<&[f32]>) -> ViaCsr {
     let n = grid.cell_count();
-    let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+    let mut count = vec![0u32; n];
     for link in &grid.via_links {
-        let ta = temp_c.map(|t| t[link.cell_a as usize]).unwrap_or(20.0);
-        let tb = temp_c.map(|t| t[link.cell_b as usize]).unwrap_or(20.0);
-        let t_avg = 0.5 * (ta + tb);
-        let scale = 1.0 / (1.0 + grid.alpha_cu * (t_avg - 20.0)).max(0.1);
-        let g = link.g_elec_s * scale;
-        adj[link.cell_a as usize].push((link.cell_b, g));
-        adj[link.cell_b as usize].push((link.cell_a, g));
+        count[link.cell_a as usize] += 1;
+        count[link.cell_b as usize] += 1;
     }
 
     let mut offset = Vec::with_capacity(n);
-    let mut count = Vec::with_capacity(n);
-    let mut entries = Vec::new();
-    for list in adj {
-        offset.push(entries.len() as u32);
-        count.push(list.len() as u32);
-        for (neighbor, g_elec) in list {
-            entries.push(GpuViaEntry { neighbor, g_elec });
-        }
+    let mut total = 0u32;
+    for &c in &count {
+        offset.push(total);
+        total += c;
     }
-    if entries.is_empty() {
+
+    let mut entries = if total == 0 {
         // Keep storage buffer non-empty for strict wgpu validation.
-        entries.push(GpuViaEntry {
+        vec![GpuViaEntry {
             neighbor: 0,
             g_elec: 0.0,
-        });
+        }]
+    } else {
+        vec![
+            GpuViaEntry {
+                neighbor: 0,
+                g_elec: 0.0,
+            };
+            total as usize
+        ]
+    };
+
+    if total > 0 {
+        let mut cursor = offset.clone();
+        for link in &grid.via_links {
+            let a = link.cell_a as usize;
+            let b = link.cell_b as usize;
+            let ta = temp_c.map(|t| t[a]).unwrap_or(20.0);
+            let tb = temp_c.map(|t| t[b]).unwrap_or(20.0);
+            let t_avg = 0.5 * (ta + tb);
+            let scale = 1.0 / (1.0 + grid.alpha_cu * (t_avg - 20.0)).max(0.1);
+            let g = link.g_elec_s * scale;
+
+            let pa = cursor[a] as usize;
+            cursor[a] += 1;
+            entries[pa] = GpuViaEntry {
+                neighbor: link.cell_b,
+                g_elec: g,
+            };
+
+            let pb = cursor[b] as usize;
+            cursor[b] += 1;
+            entries[pb] = GpuViaEntry {
+                neighbor: link.cell_a,
+                g_elec: g,
+            };
+        }
     }
+
     ViaCsr {
         offset,
         count,
@@ -300,7 +328,7 @@ impl GpuIrDropState {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
         let n = grid.cell_count();
-        let cu_u32: Vec<u32> = grid.copper_mask.iter().map(|&m| m as u32).collect();
+        let cu_u32: Vec<u32> = grid.copper_mask.par_iter().map(|&m| m as u32).collect();
 
         let sor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ir_drop_rb_sor"),

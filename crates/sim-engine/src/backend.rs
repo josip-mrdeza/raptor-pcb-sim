@@ -107,6 +107,7 @@ impl WgpuComputeContext {
             max_storage_buffers_per_shader_stage: adapter_limits
                 .max_storage_buffers_per_shader_stage
                 .max(8),
+            max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(16384),
             ..Default::default()
         };
 

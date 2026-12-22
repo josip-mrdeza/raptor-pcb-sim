@@ -1,5 +1,6 @@
 use crate::SimError;
-use crate::backend::VramBudget;
+use crate::backend::{ComputeContext, VramBudget};
+use crate::gpu_raster::rasterize_layers_gpu;
 use pcb_core::{CancellationToken, ElementId, MaterialLibrary, PcbProject};
 use rayon::prelude::*;
 
@@ -86,8 +87,21 @@ impl SimGrid {
         ]
     }
 
-    /// Builds a 2.5D multi-layer grid from `project` with automatic VRAM budget guard.
+    /// Builds a 2.5D multi-layer grid from `project` with automatic VRAM budget guard (CPU rasterizer).
     pub fn build(
+        project: &PcbProject,
+        materials: &MaterialLibrary,
+        requested_cell_mm: f32,
+        vram_budget: VramBudget,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SimError> {
+        Self::build_with_context(None, project, materials, requested_cell_mm, vram_budget, cancel)
+    }
+
+    /// Builds a 2.5D multi-layer grid using GPU hardware rasterization when `ctx` provides
+    /// an active `wgpu` device, automatically falling back to the scanline CPU rasterizer.
+    pub fn build_with_context(
+        ctx: Option<&ComputeContext>,
         project: &PcbProject,
         materials: &MaterialLibrary,
         requested_cell_mm: f32,
@@ -159,168 +173,197 @@ impl SimGrid {
         let layer_fr4_thickness_m = vec![total_t_m / num_layers as f32; num_layers];
 
         let total_cells = nx * ny * num_layers;
-        let mut copper_mask = vec![0u8; total_cells];
-        let mut net_id = vec![0u32; total_cells];
-        let mut cu_thickness_m = vec![0.0f32; total_cells];
-        let mut owner_element = vec![None; total_cells];
-
+        let plane_size = nx * ny;
         let layer_idx_of = |name: &str| -> Option<usize> {
             layer_names.iter().position(|n| n == name)
         };
 
-        // Rasterize layers in parallel.
-        let plane_size = nx * ny;
-        let per_layer: Result<Vec<_>, SimError> = (0..num_layers)
-            .into_par_iter()
-            .map(|l| {
-                cancel.check()?;
-                let lname = &layer_names[l];
-                let cu_t = layer_cu_t_m[l];
-                let mut mask = vec![0u8; plane_size];
-                let mut nets = vec![0u32; plane_size];
-                let mut thick = vec![0.0f32; plane_size];
-                let mut owners = vec![None; plane_size];
-
-                // 1. Zones
-                for zone in &project.zones {
-                    if zone.is_keepout || &zone.layer_name != lname {
-                        continue;
-                    }
-                    let polys = if !zone.filled_polygons.is_empty() {
-                        &zone.filled_polygons
-                    } else if zone.outline.len() >= 3 {
-                        std::slice::from_ref(&zone.outline)
-                    } else {
-                        continue;
-                    };
-                    for poly in polys {
-                        rasterize_polygon(
-                            poly,
-                            min_xy,
-                            cell_mm,
-                            nx,
-                            ny,
-                            zone.net_id,
-                            cu_t,
-                            ElementId::Zone(zone.id),
-                            &mut mask,
-                            &mut nets,
-                            &mut thick,
-                            &mut owners,
-                        );
-                    }
+        // Try GPU hardware rasterization first; fall back to scanline CPU rasterizer.
+        let gpu_layers = if let Some(gpu) = ctx.and_then(|c| c.gpu.as_ref()) {
+            match rasterize_layers_gpu(
+                gpu,
+                project,
+                &layer_names,
+                &layer_cu_t_m,
+                min_xy,
+                cell_mm,
+                nx,
+                ny,
+                cancel,
+            ) {
+                Ok(layers) => layers,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(e) => {
+                    tracing::warn!("GPU rasterization failed ({e}); falling back to CPU rasterizer");
+                    None
                 }
+            }
+        } else {
+            None
+        };
 
-                // 2. Segments (always overwrite zone fill so narrow traces preserve exact ownership)
-                for seg in &project.segments {
-                    if &seg.layer_name != lname {
-                        continue;
-                    }
-                    rasterize_capsule(
-                        seg.start_mm,
-                        seg.end_mm,
-                        seg.width_mm,
-                        min_xy,
-                        cell_mm,
-                        nx,
-                        ny,
-                        seg.net_id,
-                        cu_t,
-                        ElementId::Segment(seg.id),
-                        &mut mask,
-                        &mut nets,
-                        &mut thick,
-                        &mut owners,
-                    );
-                }
+        let (copper_mask, net_id, cu_thickness_m, owner_element) = if let Some(gl) = gpu_layers {
+            (gl.copper_mask, gl.net_id, gl.cu_thickness_m, gl.owner_element)
+        } else {
+            let mut copper_mask = vec![0u8; total_cells];
+            let mut net_id = vec![0u32; total_cells];
+            let mut cu_thickness_m = vec![0.0f32; total_cells];
+            let mut owner_element = vec![None; total_cells];
 
-                // 2b. Trace arcs (discretized into 16 sub-capsules preserving exact ownership)
-                for arc in &project.arcs {
-                    if &arc.layer_name != lname {
-                        continue;
+            // Rasterize layers in parallel on CPU.
+            let per_layer: Result<Vec<_>, SimError> = (0..num_layers)
+                .into_par_iter()
+                .map(|l| {
+                    cancel.check()?;
+                    let lname = &layer_names[l];
+                    let cu_t = layer_cu_t_m[l];
+                    let mut mask = vec![0u8; plane_size];
+                    let mut nets = vec![0u32; plane_size];
+                    let mut thick = vec![0.0f32; plane_size];
+                    let mut owners = vec![None; plane_size];
+
+                    // 1. Zones (scanline polygon fill)
+                    for zone in &project.zones {
+                        if zone.is_keepout || &zone.layer_name != lname {
+                            continue;
+                        }
+                        let polys = if !zone.filled_polygons.is_empty() {
+                            &zone.filled_polygons
+                        } else if zone.outline.len() >= 3 {
+                            std::slice::from_ref(&zone.outline)
+                        } else {
+                            continue;
+                        };
+                        for poly in polys {
+                            rasterize_polygon(
+                                poly,
+                                min_xy,
+                                cell_mm,
+                                nx,
+                                ny,
+                                zone.net_id,
+                                cu_t,
+                                ElementId::Zone(zone.id),
+                                &mut mask,
+                                &mut nets,
+                                &mut thick,
+                                &mut owners,
+                            );
+                        }
                     }
-                    let pts = discretize_arc_3pt(arc.start_mm, arc.mid_mm, arc.end_mm, 16);
-                    for w in pts.windows(2) {
+
+                    // 2. Segments (always overwrite zone fill so narrow traces preserve exact ownership)
+                    for seg in &project.segments {
+                        if &seg.layer_name != lname {
+                            continue;
+                        }
                         rasterize_capsule(
-                            w[0],
-                            w[1],
-                            arc.width_mm,
+                            seg.start_mm,
+                            seg.end_mm,
+                            seg.width_mm,
                             min_xy,
                             cell_mm,
                             nx,
                             ny,
-                            arc.net_id,
+                            seg.net_id,
                             cu_t,
-                            ElementId::Arc(arc.id),
+                            ElementId::Segment(seg.id),
                             &mut mask,
                             &mut nets,
                             &mut thick,
                             &mut owners,
                         );
                     }
-                }
 
-                // 3. Pads (honoring rotation_deg and Circle/Oval shapes)
-                for pad in &project.pads {
-                    let on_layer = pad.layers.iter().any(|pl| pl == "*.Cu" || pl == lname);
-                    if !on_layer || pad.kind == pcb_core::PadKind::NpThruHole {
-                        continue;
+                    // 2b. Trace arcs (discretized into 16 sub-capsules preserving exact ownership)
+                    for arc in &project.arcs {
+                        if &arc.layer_name != lname {
+                            continue;
+                        }
+                        let pts = discretize_arc_3pt(arc.start_mm, arc.mid_mm, arc.end_mm, 16);
+                        for w in pts.windows(2) {
+                            rasterize_capsule(
+                                w[0],
+                                w[1],
+                                arc.width_mm,
+                                min_xy,
+                                cell_mm,
+                                nx,
+                                ny,
+                                arc.net_id,
+                                cu_t,
+                                ElementId::Arc(arc.id),
+                                &mut mask,
+                                &mut nets,
+                                &mut thick,
+                                &mut owners,
+                            );
+                        }
                     }
-                    rasterize_pad(
-                        pad.pos_mm,
-                        pad.size_mm,
-                        pad.rotation_deg,
-                        pad.shape,
-                        min_xy,
-                        cell_mm,
-                        nx,
-                        ny,
-                        pad.net_id,
-                        cu_t,
-                        ElementId::Pad(pad.id),
-                        &mut mask,
-                        &mut nets,
-                        &mut thick,
-                        &mut owners,
-                    );
-                }
 
-                // 4. Vias (ensure annular ring is copper on spanned layers)
-                for via in &project.vias {
-                    let la = layer_idx_of(&via.start_layer).unwrap_or(0);
-                    let lb = layer_idx_of(&via.end_layer).unwrap_or(num_layers - 1);
-                    let (lo, hi) = (la.min(lb), la.max(lb));
-                    if l >= lo && l <= hi {
-                        rasterize_capsule(
-                            via.pos_mm,
-                            via.pos_mm,
-                            via.size_mm.max(cell_mm * 0.9),
+                    // 3. Pads (honoring rotation_deg and Circle/Oval shapes)
+                    for pad in &project.pads {
+                        let on_layer = pad.layers.iter().any(|pl| pl == "*.Cu" || pl == lname);
+                        if !on_layer || pad.kind == pcb_core::PadKind::NpThruHole {
+                            continue;
+                        }
+                        rasterize_pad(
+                            pad.pos_mm,
+                            pad.size_mm,
+                            pad.rotation_deg,
+                            pad.shape,
                             min_xy,
                             cell_mm,
                             nx,
                             ny,
-                            via.net_id,
+                            pad.net_id,
                             cu_t,
-                            ElementId::Via(via.id),
+                            ElementId::Pad(pad.id),
                             &mut mask,
                             &mut nets,
                             &mut thick,
                             &mut owners,
                         );
                     }
-                }
 
-                Ok((l, mask, nets, thick, owners))
-            })
-            .collect();
+                    // 4. Vias (ensure annular ring is copper on spanned layers)
+                    for via in &project.vias {
+                        let la = layer_idx_of(&via.start_layer).unwrap_or(0);
+                        let lb = layer_idx_of(&via.end_layer).unwrap_or(num_layers - 1);
+                        let (lo, hi) = (la.min(lb), la.max(lb));
+                        if l >= lo && l <= hi {
+                            rasterize_capsule(
+                                via.pos_mm,
+                                via.pos_mm,
+                                via.size_mm.max(cell_mm * 0.9),
+                                min_xy,
+                                cell_mm,
+                                nx,
+                                ny,
+                                via.net_id,
+                                cu_t,
+                                ElementId::Via(via.id),
+                                &mut mask,
+                                &mut nets,
+                                &mut thick,
+                                &mut owners,
+                            );
+                        }
+                    }
 
-        for (l, mask, nets, thick, owners) in per_layer? {
-            let start = l * plane_size;
-            copper_mask[start..start + plane_size].copy_from_slice(&mask);
-            net_id[start..start + plane_size].copy_from_slice(&nets);
-            cu_thickness_m[start..start + plane_size].copy_from_slice(&thick);
-            owner_element[start..start + plane_size].copy_from_slice(&owners);
-        }
+                    Ok((l, mask, nets, thick, owners))
+                })
+                .collect();
+
+            for (l, mask, nets, thick, owners) in per_layer? {
+                let start = l * plane_size;
+                copper_mask[start..start + plane_size].copy_from_slice(&mask);
+                net_id[start..start + plane_size].copy_from_slice(&nets);
+                cu_thickness_m[start..start + plane_size].copy_from_slice(&thick);
+                owner_element[start..start + plane_size].copy_from_slice(&owners);
+            }
+            (copper_mask, net_id, cu_thickness_m, owner_element)
+        };
 
         // Build vertical via links (hollow plated barrel conductance between adjacent layers on same net).
         let mut via_links = Vec::new();
@@ -689,7 +732,7 @@ fn rasterize_pad(
     }
 }
 
-fn discretize_arc_3pt(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], steps: usize) -> Vec<[f32; 2]> {
+pub(crate) fn discretize_arc_3pt(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], steps: usize) -> Vec<[f32; 2]> {
     let d = 2.0 * (p0[0] * (p1[1] - p2[1]) + p1[0] * (p2[1] - p0[1]) + p2[0] * (p0[1] - p1[1]));
     if d.abs() < 1e-6 {
         return vec![p0, p2];
@@ -720,6 +763,7 @@ fn discretize_arc_3pt(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], steps: usize) ->
     out
 }
 
+/// Scanline even-odd polygon fill: O(ny * verts + filled_pixels) instead of O(pixels * verts).
 #[allow(clippy::too_many_arguments)]
 fn rasterize_polygon(
     poly: &[[f32; 2]],
@@ -735,28 +779,53 @@ fn rasterize_polygon(
     thick: &mut [f32],
     owners: &mut [Option<ElementId>],
 ) {
-    if poly.len() < 3 {
+    let n = poly.len();
+    if n < 3 {
         return;
     }
-    let mut mn = [f32::INFINITY; 2];
-    let mut mx = [f32::NEG_INFINITY; 2];
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
     for p in poly {
-        mn[0] = mn[0].min(p[0]);
-        mn[1] = mn[1].min(p[1]);
-        mx[0] = mx[0].max(p[0]);
-        mx[1] = mx[1].max(p[1]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
     }
-    let ix0 = ((mn[0] - origin[0]) / cell_mm).floor().max(0.0) as usize;
-    let ix1 = ((mx[0] - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
-    let iy0 = ((mn[1] - origin[1]) / cell_mm).floor().max(0.0) as usize;
-    let iy1 = ((mx[1] - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+    let iy0 = ((min_y - origin[1]) / cell_mm).floor().max(0.0) as usize;
+    let iy1 = ((max_y - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+    if iy0 > iy1 {
+        return;
+    }
+
+    let inv_cell = 1.0 / cell_mm;
+    let mut xs = Vec::<f32>::with_capacity(32);
 
     for iy in iy0..=iy1 {
         let py = origin[1] + (iy as f32 + 0.5) * cell_mm;
-        for ix in ix0..=ix1 {
-            let px = origin[0] + (ix as f32 + 0.5) * cell_mm;
-            if point_in_polygon(px, py, poly) {
-                let idx = iy * nx + ix;
+        xs.clear();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = (poly[i][0], poly[i][1]);
+            let (xj, yj) = (poly[j][0], poly[j][1]);
+            if (yi > py) != (yj > py) {
+                let x_hit = xi + (py - yi) * (xj - xi) / (yj - yi);
+                xs.push(x_hit);
+            }
+            j = i;
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_unstable_by(|a, b| a.total_cmp(b));
+        let row_base = iy * nx;
+        for pair in xs.as_chunks::<2>().0 {
+            let x_start = ((pair[0] - origin[0]) * inv_cell - 0.5).ceil().max(0.0) as usize;
+            let x_end = ((pair[1] - origin[0]) * inv_cell - 0.5)
+                .floor()
+                .min((nx - 1) as f32) as isize;
+            if x_end < x_start as isize {
+                continue;
+            }
+            for ix in x_start..=(x_end as usize) {
+                let idx = row_base + ix;
                 mask[idx] = 1;
                 nets[idx] = net;
                 thick[idx] = cu_t;
@@ -764,20 +833,4 @@ fn rasterize_polygon(
             }
         }
     }
-}
-
-fn point_in_polygon(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        let intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
 }

@@ -43,6 +43,8 @@ pub struct JobProgress {
     pub stage: String,
     pub fraction: f32,
     pub detail: String,
+    /// Optional estimated seconds remaining until completion (`None` while calibrating).
+    pub eta_seconds: Option<f32>,
 }
 
 impl JobProgress {
@@ -51,6 +53,12 @@ impl JobProgress {
             stage: stage.into(),
             fraction: fraction.clamp(0.0, 1.0),
             detail: detail.into(),
+            eta_seconds: None,
         }
+    }
+
+    pub fn with_eta(mut self, eta_seconds: Option<f32>) -> Self {
+        self.eta_seconds = eta_seconds.filter(|s| s.is_finite() && *s >= 0.0);
+        self
     }
 }

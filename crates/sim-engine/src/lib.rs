@@ -7,6 +7,7 @@
 pub mod backend;
 #[cfg(feature = "cuda")]
 pub mod cuda_stub;
+mod gpu_raster;
 pub mod grid;
 pub mod ir_drop;
 pub mod probe_eval;

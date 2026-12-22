@@ -118,7 +118,8 @@ fn run_smoke_test() -> Result<(), String> {
     );
 
     let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
-    let grid = SimGrid::build(
+    let grid = SimGrid::build_with_context(
+        Some(&compute),
         &project,
         &MaterialLibrary::default_engineering(),
         prefs.sim_defaults.cell_size_mm,
@@ -320,7 +321,9 @@ fn run_smoke_pcb(
     let prefs = AppPreferences::default();
     let cell_mm = cell_mm_override.unwrap_or(prefs.sim_defaults.cell_size_mm);
     let budget = VramBudget::from_capabilities(&compute.capabilities, vram_pct);
-    let grid = SimGrid::build(
+    let t_raster = std::time::Instant::now();
+    let grid = SimGrid::build_with_context(
+        Some(&compute),
         &project,
         &MaterialLibrary::default_engineering(),
         cell_mm,
@@ -328,16 +331,18 @@ fn run_smoke_pcb(
         &cancel,
     )
     .map_err(|e| format!("grid build failed: {e}"))?;
+    let raster_s = t_raster.elapsed().as_secs_f64();
     for w in &grid.warnings {
         println!("[pcb-diag] WARNING: {w}");
     }
     println!(
-        "[pcb-diag] grid: {}×{}×{} ({:.2} mm), via_links={}",
+        "[pcb-diag] grid: {}×{}×{} ({:.2} mm), via_links={}, raster_time={:.3} s",
         grid.nx,
         grid.ny,
         grid.num_layers,
         grid.cell_size_mm,
-        grid.via_links.len()
+        grid.via_links.len(),
+        raster_s
     );
 
     let cfg = ThermalConfig {

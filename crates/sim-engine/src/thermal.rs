@@ -175,26 +175,49 @@ fn precompute_thermal(grid: &SimGrid, env: &ThermalEnvironment) -> ThermalPrecom
             }
         });
 
-    let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+    let mut via_count = vec![0u32; n];
     for link in &grid.via_links {
-        adj[link.cell_a as usize].push((link.cell_b, link.g_therm_wk));
-        adj[link.cell_b as usize].push((link.cell_a, link.g_therm_wk));
+        via_count[link.cell_a as usize] += 1;
+        via_count[link.cell_b as usize] += 1;
     }
     let mut via_offset = Vec::with_capacity(n);
-    let mut via_count = Vec::with_capacity(n);
-    let mut via_entries = Vec::new();
-    for list in adj {
-        via_offset.push(via_entries.len() as u32);
-        via_count.push(list.len() as u32);
-        for (neighbor, g_therm) in list {
-            via_entries.push(GpuThermalViaEntry { neighbor, g_therm });
-        }
+    let mut total_via = 0u32;
+    for &c in &via_count {
+        via_offset.push(total_via);
+        total_via += c;
     }
-    if via_entries.is_empty() {
-        via_entries.push(GpuThermalViaEntry {
+    let mut via_entries = if total_via == 0 {
+        vec![GpuThermalViaEntry {
             neighbor: 0,
             g_therm: 0.0,
-        });
+        }]
+    } else {
+        vec![
+            GpuThermalViaEntry {
+                neighbor: 0,
+                g_therm: 0.0,
+            };
+            total_via as usize
+        ]
+    };
+    if total_via > 0 {
+        let mut cursor = via_offset.clone();
+        for link in &grid.via_links {
+            let a = link.cell_a as usize;
+            let b = link.cell_b as usize;
+            let pa = cursor[a] as usize;
+            cursor[a] += 1;
+            via_entries[pa] = GpuThermalViaEntry {
+                neighbor: link.cell_b,
+                g_therm: link.g_therm_wk,
+            };
+            let pb = cursor[b] as usize;
+            cursor[b] += 1;
+            via_entries[pb] = GpuThermalViaEntry {
+                neighbor: link.cell_a,
+                g_therm: link.g_therm_wk,
+            };
+        }
     }
 
     let h_top_area = (env.effective_h_top() * area) as f32;
@@ -288,6 +311,8 @@ pub fn solve_coupled_thermal(
     let mut last_ir_load_factor = config.load_waveform.factor_at(0.0);
 
     let streaming = stream_tx.is_some();
+    let transient_start = Instant::now();
+    let mut smoothed_eta_s: Option<f64> = None;
 
     while t_cur <= duration_s + 1e-9 {
         cancel.check()?;
@@ -329,15 +354,39 @@ pub fn solve_coupled_thermal(
                 (mn, mx, ps)
             };
 
+            let sim_frac = (t_cur / duration_s).clamp(0.0, 1.0);
+            let overall_frac = if is_done {
+                1.0f32
+            } else {
+                (0.10 + 0.90 * sim_frac).clamp(0.0, 1.0) as f32
+            };
+            let eta_s = if is_done {
+                Some(0.0f32)
+            } else {
+                let elapsed = transient_start.elapsed().as_secs_f64();
+                if sim_frac >= 0.01 && elapsed >= 0.25 {
+                    let raw = (elapsed * (1.0 - sim_frac) / sim_frac).max(0.0);
+                    let next = match smoothed_eta_s {
+                        Some(prev) => 0.75 * prev + 0.25 * raw,
+                        None => raw,
+                    };
+                    smoothed_eta_s = Some(next);
+                    Some(next as f32)
+                } else {
+                    None
+                }
+            };
+
             let progress = JobProgress::new(
                 if config.thermal_only {
                     "Transient Thermal (Implicit)"
                 } else {
                     "Coupled Electro-Thermal"
                 },
-                (t_cur / duration_s).clamp(0.0, 1.0) as f32,
+                overall_frac,
                 format!("t = {t_cur:.2} / {duration_s:.1} s"),
-            );
+            )
+            .with_eta(eta_s);
 
             if let Some(tx) = stream_tx {
                 let mut probe_samples =
