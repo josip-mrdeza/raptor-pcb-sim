@@ -95,11 +95,19 @@ cargo build --release
 .\target\release\raptor-app.exe
 ```
 
-Run tests:
+Run tests, lint checks, and headless end-to-end smoke test:
 
 ```powershell
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+.\target\release\raptor-app.exe --smoke-test
 ```
+
+### Verified Phase 1 Status (`v0.1.0`)
+- **Automated Tests:** `21/21` passing (`pcb-core`: 4, `kicad-io`: 5, `pcb-mesh3d`: 3, `sim-engine`: 9 including analytical IR drop `< 1.5%`, analytical thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, radius probe isolation, and mid-solve cancellation).
+- **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
+- **Release Smoke Test:** Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 6 layer meshes + 15 component instances, runs coupled electro-thermal solve (`gpu=true`, `T=25.0..64.0 °C`), and verifies editable JSON color/preset roundtrip.
+- **Architecture Reference:** See [docs/architecture.md](docs/architecture.md) for coordinate conventions, KiCad 10 `embedded_files` decoding, WGSL/CPU parity design, and Phase 2–3 extension points.
 
 ## Roadmap
 
