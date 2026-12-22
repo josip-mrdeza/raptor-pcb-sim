@@ -26,6 +26,11 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - Full stackup Z-coordinate extraction, `Edge.Cuts` contour chaining (with cutouts), rotated footprint-to-board pad transforms, copper zone `filled_polygon` extraction, and schematic value/TDP/property merging.
 - Includes `samples/buck_regulator_demo.kicad_pcb` + `.kicad_sch`: a 4-layer 60×40 mm 24V→5V/4A buck converter with thermal vias and a deliberate 0.35 mm bottleneck trace for IR drop, current crowding, and thermal validation.
 
+### `pcb-mesh3d` — 3D Board Assembly & BVH Picker (`feat/pcb-mesh3d`)
+- Extrudes FR-4 dielectric substrate (`earcutr` with cutouts), per-layer copper traces/zones/pads, and plated vias into right-handed Z-up 3D geometry.
+- 3-tier parallel (`rayon`) component assembly with GPU instancing deduplication: (1) embedded/local `.wrl` (built-in VRML 2.0 parser), `.glb`/`.gltf`, `.obj`, `.stl`; (2) parametric IPC-7351 procedural packages (SMD passives, SOIC/QFP/QFN, DPAK/TO-252, inductors, electrolytic caps, terminal blocks); (3) courtyard proxy fallback.
+- AABB BVH ray picker (`BvhPicker`) with semantic priority ordering for component/via/pad/trace/zone selection cycling.
+
 ## Workspace Layout
 
 | Crate | Responsibility |

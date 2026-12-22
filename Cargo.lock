@@ -2621,6 +2621,7 @@ dependencies = [
  "earcutr",
  "glam",
  "gltf",
+ "kicad-io",
  "pcb-core",
  "rayon",
  "stl_io",

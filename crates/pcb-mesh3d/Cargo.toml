@@ -15,3 +15,6 @@ tobj = { workspace = true }
 stl_io = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+kicad-io = { workspace = true }
