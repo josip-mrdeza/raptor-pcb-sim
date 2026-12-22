@@ -101,14 +101,18 @@ Every field inside `ui_colors` supports partial overrides (`#RGB`, `#RRGGBB`, or
 | `crates/kicad-io` | KiCad 10 S-expression parser, ZSTD `embedded_files`, `.kicad_sch` merger |
 | `crates/pcb-mesh3d` | Board/copper/via extrusion, VRML/glTF/OBJ/STL loader, IPC-7351 procedural 3D, BVH picker |
 | `crates/sim-engine` | `ComputeBackend`, 2.5D rasterizer, DC IR Drop & Coupled Transient Thermal solvers |
-| `crates/raptor-app` | `eframe`/`egui` desktop UI, custom `wgpu` PBR viewport, cancellable `JobManager` |
+| `crates/raptor-app` | `eframe`/`egui` desktop UI, custom `wgpu` PBR viewport, cancellable `JobManager`, live hot-reload sync |
+| `crates/raptor-mcp` | Official `rmcp` v3.17 MCP server (`stdio` + Streamable HTTP, `--compact-schemas`, safe S-expr patcher, `kicad-cli`, PNG heatmaps) |
 
 ## Build & Run
 
 ```powershell
 cargo build --release
 .\target\release\raptor-app.exe
+.\target\release\raptor-mcp.exe --http 127.0.0.1:8765 --compact-schemas
 ```
+
+See [docs/mcp_server.md](docs/mcp_server.md) for **Antigravity**, **Ghost Inference**, and **Ollama** setup guides plus live `raptor-app` hot-reload sync.
 
 Run tests, lint checks, and headless end-to-end smoke test:
 
@@ -119,8 +123,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 .\target\release\raptor-app.exe --smoke-pcb path\to\board.kicad_pcb --cell-mm 0.10 --duration 60 --sample-dt 0.1 --ambient 20 --stream
 ```
 
-### Verified Status (`fix/mna-copper-impedance-and-trace-currents`, Issues `#4`–`#7`)
-- **Automated Tests:** `47/47` passing (`pcb-core`: 8, `kicad-io`: 7, `pcb-mesh3d`: 5, `sim-engine`: 27 including `sparse_lu` vs. dense parity on zero-diagonal saddle-point matrices `< 1e-11`, copper trace resistance limiting capacitor inrush with exact per-segment KCL `< 1e-5 A`, T-junction KCL conservation `< 1e-5 A`, passive downstream power-rail suppression & 4-terminal Kelvin shunt `R18` pins `1 ↔ 4`, real 4-layer `bms_4s_5a.kicad_pcb` MNA benchmark `C16.1` peak **`1.703 A`** down from `~70+ A` in **`0.990 s` release** with `1,089` copper element waveforms, plus all prior analytical RC/RL/RLC/diode/IR/thermal/GPU tests).
+### Verified Status (`feat/raptor-mcp-server`)
+- **Automated Tests:** `52/52` passing (`pcb-core`: 8, `kicad-io`: 7, `pcb-mesh3d`: 5, `sim-engine`: 27, `raptor-app`: 1 loopback live-sync test, `raptor-mcp`: 4 covering `rmcp` v3.17 stdio handshake & `--compact-schemas`, Streamable HTTP `/health` & `/mcp`, end-to-end demo board MNA/IR/grid-cache/PNG heatmap, and safe `in_place: true` `.bak` S-expr patching with schematic sync).
 - **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
 - **GPU Rasterization & Resident Solver Performance (`NVIDIA GeForce RTX 4050 Laptop GPU / Vulkan`):**
   - Hardware `wgpu` `Rgba32Uint` PCB grid rasterization (`earcutr` zone triangles + analytic SDF quads) + zero-alloc counting-sort CSR builder, persistent `GpuIrDropState` + half-width packed Red-Black WGSL kernels (`100%` active warp lanes), GPU-side `ir_reduce.wgsl` (`<= 4 KB` convergence readback), GPU-side `thermal_reduce.wgsl` (`<= 8–32 KB` min/max + probe gather), Rayon-parallel postprocessing/precompute, `Arc<Vec<f32>>` zero-copy snapshot sharing, and coalesced UI heatmap refreshes.
