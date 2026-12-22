@@ -47,6 +47,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let my_net = net_id[idx];
+    if (my_net == 0u) {
+        return;
+    }
     let g_c = g_eff[idx];
     if (g_c <= 0.0) {
         return;

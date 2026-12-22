@@ -429,7 +429,10 @@ impl SimGrid {
                         lx.abs() <= hx && ly.abs() <= hy
                     };
                     if inside {
-                        cells.push((l * plane_size + iy * nx + ix) as u32);
+                        let idx = l * plane_size + iy * nx + ix;
+                        if copper_mask[idx] != 0 && (pad.net_id == 0 || net_id[idx] == pad.net_id) {
+                            cells.push(idx as u32);
+                        }
                     }
                 }
             }
@@ -443,9 +446,28 @@ impl SimGrid {
             cells
         };
 
+        let mut seen_net_voltage: std::collections::HashMap<u32, (f32, String)> =
+            std::collections::HashMap::new();
         for vs in &project.boundary_conditions.voltage_sources {
             if !vs.enabled {
                 continue;
+            }
+            if vs.net_id != 0 {
+                if let Some((prev_v, prev_name)) = seen_net_voltage.get(&vs.net_id) {
+                    if (prev_v - vs.voltage_v).abs() > 1e-3 {
+                        warnings.push(format!(
+                            "Conflicting voltage sources on net '{}' (#{}): '{}' ({:.2} V) vs '{}' ({:.2} V) — causes a direct copper short.",
+                            project.net_name(vs.net_id),
+                            vs.net_id,
+                            prev_name,
+                            prev_v,
+                            vs.name,
+                            vs.voltage_v
+                        ));
+                    }
+                } else {
+                    seen_net_voltage.insert(vs.net_id, (vs.voltage_v, vs.name.clone()));
+                }
             }
             let cells = vs.pad_id.map(find_pad_cells).unwrap_or_default();
             if !cells.is_empty() {

@@ -121,3 +121,122 @@ fn test_parser_cancellation() {
     let res_file = crate::parse_kicad_pcb_file(Path::new("nonexistent.kicad_pcb"), &cancel);
     assert!(matches!(res_file, Err(crate::KicadIoError::Cancelled)));
 }
+
+#[test]
+fn test_parse_kicad10_string_nets_layer_order_and_bms_rails() {
+    // KiCad 10 (version 20260206) omits top-level `(net <id> "<name>")`, uses string-only `(net "/Name")`
+    // on pads/segments/vias/zones, and assigns non-monotonic copper layer IDs (`B.Cu = 2` < `In1.Cu = 4`).
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (generator "pcbnew")
+      (generator_version "10.0")
+      (general (thickness 1.6))
+      (layers
+        (0 "F.Cu" signal)
+        (4 "In1.Cu" signal)
+        (6 "In2.Cu" signal)
+        (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user)
+      )
+      (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+      (footprint "Connector_AMASS:AMASS_XT60-M"
+        (layer "F.Cu")
+        (at 10 10)
+        (property "Reference" "J1")
+        (property "Value" "DC_IN_30V_10A")
+        (pad "1" thru_hole circle (at 0 0) (size 4.5 4.5) (drill 2.5) (layers "*.Cu") (net "/+VIN_30V"))
+        (pad "2" thru_hole circle (at 7 0) (size 4.5 4.5) (drill 2.5) (layers "*.Cu") (net "/GND"))
+      )
+      (footprint "Connector_AMASS:AMASS_XT60-M"
+        (layer "F.Cu")
+        (at 30 10)
+        (property "Reference" "J2")
+        (property "Value" "BATT_PACK_XT60")
+        (pad "1" thru_hole circle (at 0 0) (size 4.5 4.5) (drill 2.5) (layers "*.Cu") (net "/+BATT"))
+        (pad "2" thru_hole circle (at 7 0) (size 4.5 4.5) (drill 2.5) (layers "*.Cu") (net "/GND"))
+      )
+      (footprint "Connector_JST:JST_XH_5P"
+        (layer "F.Cu")
+        (at 20 20)
+        (property "Reference" "J3")
+        (property "Value" "BAL_JST_XH_5P")
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "/+BATT"))
+        (pad "2" thru_hole circle (at 2.5 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "/CELL3"))
+        (pad "3" thru_hole circle (at 5.0 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "/CELL2"))
+        (pad "4" thru_hole circle (at 7.5 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "/CELL1"))
+        (pad "5" thru_hole circle (at 10.0 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "/GND"))
+      )
+      (footprint "Package_TO_SOT_SMD:TDSON-8-1"
+        (layer "F.Cu")
+        (at 10 20)
+        (property "Reference" "Q1")
+        (property "Value" "AON6411")
+        (pad "5" smd rect (at 0 0) (size 4.0 4.0) (layers "F.Cu") (net "/+VIN_30V"))
+        (pad "1" smd rect (at 0 5) (size 2.0 2.0) (layers "F.Cu") (net "/+VIN_PROT"))
+      )
+      (segment (start 10 10) (end 10 20) (width 2.0) (layer "F.Cu") (net "/+VIN_30V"))
+      (via (at 17 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "/GND"))
+      (zone
+        (net "/GND")
+        (layer "In1.Cu")
+        (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))
+        (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))
+      )
+    )"#;
+
+    let proj = parse_kicad_pcb_str(src, &CancellationToken::new()).expect("parse KiCad 10");
+
+    // 1. Copper layers must be in physical top-to-bottom order, NOT sorted by KiCad 10 ID (0, 2, 4, 6).
+    let cu_names: Vec<&str> = proj
+        .stackup
+        .copper_layers()
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(cu_names, vec!["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+
+    // 2. All string-only nets must be interned with non-zero unique IDs and proper classifications.
+    let gnd = proj.nets.iter().find(|n| n.name == "/GND").expect("/GND");
+    let vin30 = proj
+        .nets
+        .iter()
+        .find(|n| n.name == "/+VIN_30V")
+        .expect("/+VIN_30V");
+    let vin_prot = proj
+        .nets
+        .iter()
+        .find(|n| n.name == "/+VIN_PROT")
+        .expect("/+VIN_PROT");
+    let batt = proj
+        .nets
+        .iter()
+        .find(|n| n.name == "/+BATT")
+        .expect("/+BATT");
+    assert_ne!(gnd.id, 0);
+    assert_ne!(vin30.id, 0);
+    assert_ne!(gnd.id, vin30.id);
+    assert_eq!(gnd.hint, pcb_core::NetClassHint::Ground);
+    assert_eq!(vin30.hint, pcb_core::NetClassHint::Power);
+    assert_eq!(batt.hint, pcb_core::NetClassHint::Power);
+    assert_eq!(proj.zones[0].net_id, gnd.id);
+    assert_eq!(proj.zones[0].net_name, "/GND");
+    assert_eq!(proj.segments[0].net_id, vin30.id);
+    assert_eq!(proj.vias[0].net_id, gnd.id);
+
+    // 3. Context-aware BMS rail voltage inference: +VIN_PROT inherits 30 V, 4S +BATT infers 16.8 V.
+    let vs_vin_prot = proj
+        .boundary_conditions
+        .voltage_sources
+        .iter()
+        .find(|v| v.net_id == vin_prot.id)
+        .expect("+VIN_PROT voltage source");
+    assert!((vs_vin_prot.voltage_v - 30.0).abs() < 1e-3);
+
+    let vs_batt = proj
+        .boundary_conditions
+        .voltage_sources
+        .iter()
+        .find(|v| v.net_id == batt.id)
+        .expect("+BATT voltage source");
+    assert!((vs_batt.voltage_v - 16.8).abs() < 1e-3);
+}
