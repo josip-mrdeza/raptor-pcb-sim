@@ -6,8 +6,8 @@ use crate::probe_eval::{ProbeGatherPlan, evaluate_probes};
 use bytemuck::{Pod, Zeroable};
 use crossbeam_channel::Sender;
 use pcb_core::{
-    CancellationToken, ElementId, ElementMetrics, FieldQuantity, JobProgress, LoadWaveform, Probe,
-    ThermalEnvironment,
+    CancellationToken, CircuitTimeSeries, ElementId, ElementMetrics, ElementWaveform,
+    FieldQuantity, JobProgress, LoadWaveform, PcbProject, Probe, ThermalEnvironment,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -70,6 +70,7 @@ pub struct SimFrameSnapshot {
     pub probe_samples: Vec<(u32, FieldQuantity, f64)>,
     pub element_metrics: HashMap<ElementId, ElementMetrics>,
     pub hotpaths: Vec<HotpathReport>,
+    pub circuit_ts: Arc<CircuitTimeSeries>,
     pub progress: JobProgress,
     pub used_gpu: bool,
     pub heatmap_dirty: bool,
@@ -82,6 +83,7 @@ pub struct ThermalResult {
     pub max_temp_c: f32,
     pub min_temp_c: f32,
     pub last_ir: Option<IrDropResult>,
+    pub mna: Option<crate::mna::MnaResult>,
     pub steps_executed: u64,
     pub dt_s: f32,
     pub used_gpu: bool,
@@ -438,6 +440,7 @@ pub fn solve_coupled_thermal(
                     } else {
                         Vec::new()
                     },
+                    circuit_ts: Arc::new(CircuitTimeSeries::default()),
                     progress,
                     used_gpu,
                     heatmap_dirty: need_full_heatmap,
@@ -565,10 +568,145 @@ pub fn solve_coupled_thermal(
         max_temp_c: max_t,
         min_temp_c: min_t,
         last_ir,
+        mna: None,
         steps_executed,
         dt_s: pre.macro_dt_s,
         used_gpu,
     })
+}
+
+/// Runs the pure-Rust `f64` transient MNA RLC solver first, feeds its RMS component power losses
+/// into the grid where manual TDP was unset, runs the coupled 2.5D GPU IR-drop & 3D-layered
+/// thermal solver, and merges per-element thermal/IR waveforms into `circuit_ts`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_coupled_thermal_with_mna(
+    ctx: &ComputeContext,
+    project: &PcbProject,
+    grid: &SimGrid,
+    config: &ThermalConfig,
+    mna_cfg: &crate::mna::MnaConfig,
+    probes: &[Probe],
+    stream_tx: Option<&Sender<SimFrameSnapshot>>,
+    cancel: &CancellationToken,
+) -> Result<ThermalResult, SimError> {
+    cancel.check()?;
+    let mut mna_res = crate::mna::solve_transient_mna(project, mna_cfg, cancel)?;
+
+    // Build an updated boundary power copy augmenting unset manual TDP with MNA RMS losses.
+    let mut grid_for_solve = grid.clone();
+    if !mna_res.component_power_w.is_empty() {
+        let plane = grid_for_solve.nx * grid_for_solve.ny;
+        let mut comp_cell_counts: HashMap<u32, usize> = HashMap::new();
+        for pad in &project.pads {
+            if !mna_res.component_power_w.contains_key(&pad.footprint_id) {
+                continue;
+            }
+            let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
+                .floor() as isize;
+            let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
+                .floor() as isize;
+            if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
+                *comp_cell_counts.entry(pad.footprint_id).or_default() += 1;
+            }
+        }
+        for pad in &project.pads {
+            let Some(&p_mna) = mna_res.component_power_w.get(&pad.footprint_id) else {
+                continue;
+            };
+            let manual_tdp = project
+                .footprints
+                .iter()
+                .find(|f| f.id == pad.footprint_id)
+                .map(|f| f.power_dissipation_w)
+                .unwrap_or(0.0);
+            if manual_tdp > 1e-4 || p_mna < 1e-5 {
+                continue;
+            }
+            let cnt = comp_cell_counts.get(&pad.footprint_id).copied().unwrap_or(1) as f32;
+            let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
+                .floor() as isize;
+            let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
+                .floor() as isize;
+            if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
+                let l = pad
+                    .layers
+                    .iter()
+                    .find_map(|ln| grid_for_solve.layer_names.iter().position(|n| n == ln))
+                    .unwrap_or(0);
+                let idx = l * plane + cy as usize * grid_for_solve.nx + cx as usize;
+                grid_for_solve.boundaries.component_power_w[idx] += (p_mna / cnt).min(5.0);
+            }
+        }
+    }
+
+    // Intercept streamed frames so we can attach `circuit_ts` and record thermal/IR element curves.
+    let (mid_tx, mid_rx) = crossbeam_channel::unbounded::<SimFrameSnapshot>();
+    let forwarder = stream_tx.map(|outer_tx| {
+        let outer = outer_tx.clone();
+        let circuit_arc = Arc::new(mna_res.circuit_ts.clone());
+        std::thread::spawn(move || {
+            let mut sent_circuit = false;
+            while let Ok(mut snap) = mid_rx.recv() {
+                if !sent_circuit || snap.done {
+                    snap.circuit_ts = Arc::clone(&circuit_arc);
+                    sent_circuit = true;
+                }
+                let _ = outer.send(snap);
+            }
+        })
+    });
+
+    let mut res = solve_coupled_thermal(
+        ctx,
+        &grid_for_solve,
+        config,
+        probes,
+        if stream_tx.is_some() { Some(&mid_tx) } else { None },
+        cancel,
+    )?;
+    drop(mid_tx);
+    if let Some(h) = forwarder {
+        let _ = h.join();
+    }
+
+    // Populate thermal & IR readouts onto element waveforms so clicking traces/vias/zones shows graphs.
+    let t_end = config.env.duration_s.max(0.1) as f64;
+    if let Some(ir) = &res.last_ir {
+        for (&eid, m) in &ir.element_metrics {
+            let ew = mna_res
+                .circuit_ts
+                .elements
+                .entry(eid)
+                .or_insert_with(ElementWaveform::default);
+            if ew.voltage_v.is_empty()
+                && let Some(v) = m.voltage_v
+            {
+                ew.voltage_v.push((0.0, v as f64));
+                ew.voltage_v.push((t_end, v as f64));
+            }
+            if ew.current_a.is_empty()
+                && let Some(i_a) = m.current_a
+            {
+                ew.current_a.push((0.0, i_a as f64));
+                ew.current_a.push((t_end, i_a as f64));
+            }
+        }
+    }
+    let temp_metrics = build_element_metrics(&grid_for_solve, &res.final_temp_c, res.last_ir.as_ref());
+    for (eid, m) in temp_metrics {
+        if let Some(t_pk) = m.temp_c {
+            let ew = mna_res
+                .circuit_ts
+                .elements
+                .entry(eid)
+                .or_insert_with(ElementWaveform::default);
+            ew.temp_c.push((0.0, config.env.ambient_c as f64));
+            ew.temp_c.push((t_end, t_pk as f64));
+        }
+    }
+
+    res.mna = Some(mna_res);
+    Ok(res)
 }
 
 fn parallel_minmax(values: &[f32]) -> (f32, f32) {

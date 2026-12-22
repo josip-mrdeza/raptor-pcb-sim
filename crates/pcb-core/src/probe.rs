@@ -1,4 +1,5 @@
 use crate::color::HexColor;
+use crate::selection::ElementId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -242,6 +243,112 @@ pub fn export_csv(buffer: &TimeSeriesBuffer, probes: &[Probe]) -> String {
                     v
                 );
             }
+        }
+    }
+    out
+}
+
+/// Time-series waveform for a single deduplicated logical pin on a component footprint.
+/// Multiple physical pads sharing the same `pin_number` are merged (`pad_count > 1`, current summed).
+#[derive(Debug, Clone, Default)]
+pub struct PinWaveform {
+    pub footprint_id: u32,
+    pub reference: String,
+    pub pin_number: String,
+    pub net_id: u32,
+    pub net_name: String,
+    pub pad_count: usize,
+    pub voltage_v: Vec<(f64, f64)>,
+    pub current_a: Vec<(f64, f64)>,
+    pub power_w: Vec<(f64, f64)>,
+}
+
+/// Time-series waveforms associated with a PCB element (footprint, trace, arc, via, or zone).
+#[derive(Debug, Clone, Default)]
+pub struct ElementWaveform {
+    pub voltage_v: Vec<(f64, f64)>,
+    pub current_a: Vec<(f64, f64)>,
+    pub power_w: Vec<(f64, f64)>,
+    pub temp_c: Vec<(f64, f64)>,
+}
+
+/// Complete transient MNA + electro-thermal waveform store keyed by logical pin and element ID.
+#[derive(Debug, Clone, Default)]
+pub struct CircuitTimeSeries {
+    /// Keyed by `(footprint_id, pin_number)` — guarantees duplicate pads map to a single graph.
+    pub pins: BTreeMap<(u32, String), PinWaveform>,
+    /// Keyed by `ElementId` for footprints (total P/T), segments/arcs (KCL I/V/T), vias, and zones.
+    pub elements: BTreeMap<ElementId, ElementWaveform>,
+    /// Suggested electrical transient end time [s] for quick-zooming RLC curves.
+    pub electrical_transient_end_s: f64,
+    /// Diagnostic summary of extracted circuit components (`R/L/C/D/Q/sources`).
+    pub circuit_summary: String,
+}
+
+impl CircuitTimeSeries {
+    pub fn clear(&mut self) {
+        self.pins.clear();
+        self.elements.clear();
+        self.electrical_transient_end_s = 0.0;
+        self.circuit_summary.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty() && self.elements.is_empty()
+    }
+
+    /// Returns all deduplicated logical pin waveforms for `footprint_id`, naturally sorted.
+    pub fn pins_for_footprint(&self, footprint_id: u32) -> Vec<&PinWaveform> {
+        let mut out: Vec<&PinWaveform> = self
+            .pins
+            .values()
+            .filter(|pw| pw.footprint_id == footprint_id)
+            .collect();
+        out.sort_by(|a, b| match (a.pin_number.parse::<u32>(), b.pin_number.parse::<u32>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb).then_with(|| a.pin_number.cmp(&b.pin_number)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => a.pin_number.cmp(&b.pin_number),
+        });
+        out
+    }
+
+    pub fn pin(&self, footprint_id: u32, pin_number: &str) -> Option<&PinWaveform> {
+        self.pins.get(&(footprint_id, pin_number.trim().to_string()))
+    }
+}
+
+/// Exports deduplicated pin waveforms as RFC-4180 CSV.
+pub fn export_pin_csv(pins: &[&PinWaveform]) -> String {
+    let mut out = String::new();
+    out.push_str("reference,pin,net,pad_count,time_s,voltage_v,current_a,power_w\n");
+    for pw in pins {
+        let n = pw
+            .voltage_v
+            .len()
+            .max(pw.current_a.len())
+            .max(pw.power_w.len());
+        let net_esc = if pw.net_name.contains(',') || pw.net_name.contains('"') {
+            format!("\"{}\"", pw.net_name.replace('"', "\"\""))
+        } else {
+            pw.net_name.clone()
+        };
+        for i in 0..n {
+            let t = pw
+                .voltage_v
+                .get(i)
+                .or_else(|| pw.current_a.get(i))
+                .or_else(|| pw.power_w.get(i))
+                .map(|&(t, _)| t)
+                .unwrap_or(0.0);
+            let v = pw.voltage_v.get(i).map(|&(_, y)| y).unwrap_or(0.0);
+            let c = pw.current_a.get(i).map(|&(_, y)| y).unwrap_or(0.0);
+            let p = pw.power_w.get(i).map(|&(_, y)| y).unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{:.9e},{:.6e},{:.6e},{:.6e}",
+                pw.reference, pw.pin_number, net_esc, pw.pad_count, t, v, c, p
+            );
         }
     }
     out

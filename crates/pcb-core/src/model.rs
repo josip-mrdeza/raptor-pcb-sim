@@ -463,6 +463,14 @@ pub struct ModelRef {
     pub rotate_deg: [f32; 3],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalPin {
+    pub pin_number: String,
+    pub pad_ids: Vec<u32>,
+    pub net_id: u32,
+    pub pad_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Footprint {
     pub id: u32,
@@ -470,6 +478,9 @@ pub struct Footprint {
     pub reference: String,
     pub value: String,
     pub library_id: String,
+    /// Optional schematic symbol `lib_id` (e.g., `Device:L`, `Device:C_Polarized`) merged from `.kicad_sch`.
+    #[serde(default)]
+    pub symbol_lib_id: Option<String>,
     /// `"F.Cu"` (top) or `"B.Cu"` (bottom).
     pub layer_name: String,
     pub pos_mm: [f32; 2],
@@ -524,6 +535,43 @@ impl Footprint {
         ]
         .iter()
         .any(|kw| lib.contains(kw) || val.contains(kw))
+    }
+
+    /// Groups physical pads belonging to this footprint by `pad.number` so duplicate pads
+    /// (e.g., multi-pad drain/source/GND pins `5, 5, 5`) merge into a single logical pin.
+    /// Sorted naturally (numeric pins ascending first, then alphanumeric lexicographically).
+    pub fn logical_pins(&self, pads: &[Pad]) -> Vec<LogicalPin> {
+        let mut grouped: BTreeMap<String, LogicalPin> = BTreeMap::new();
+        for pad in pads {
+            if pad.footprint_id != self.id || pad.kind == PadKind::NpThruHole {
+                continue;
+            }
+            let trimmed = pad.number.trim();
+            let key = if trimmed.is_empty() {
+                format!("Pad#{}", pad.id)
+            } else {
+                trimmed.to_string()
+            };
+            let entry = grouped.entry(key.clone()).or_insert_with(|| LogicalPin {
+                pin_number: key,
+                pad_ids: Vec::new(),
+                net_id: pad.net_id,
+                pad_count: 0,
+            });
+            entry.pad_ids.push(pad.id);
+            entry.pad_count += 1;
+            if entry.net_id == 0 && pad.net_id != 0 {
+                entry.net_id = pad.net_id;
+            }
+        }
+        let mut pins: Vec<LogicalPin> = grouped.into_values().collect();
+        pins.sort_by(|a, b| match (a.pin_number.parse::<u32>(), b.pin_number.parse::<u32>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb).then_with(|| a.pin_number.cmp(&b.pin_number)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => a.pin_number.cmp(&b.pin_number),
+        });
+        pins
     }
 }
 
@@ -714,6 +762,7 @@ mod tests {
             reference: r.into(),
             value: val.into(),
             library_id: lib.into(),
+            symbol_lib_id: None,
             layer_name: "F.Cu".into(),
             pos_mm: [0.0, 0.0],
             rotation_deg: 0.0,
@@ -785,5 +834,55 @@ mod tests {
             Some(PowerLabelCategory::OtherPower)
         );
         assert_eq!(classify_power_label("SPI_CLK", NetClassHint::Signal, None), None);
+    }
+
+    #[test]
+    fn test_logical_pins_deduplicates_duplicate_pin_numbers() {
+        let fp = Footprint {
+            id: 7,
+            uuid: String::new(),
+            reference: "Q1".into(),
+            value: "NMOS".into(),
+            library_id: "Package_SO:PowerPAK".into(),
+            symbol_lib_id: Some("Transistor_FET:Q_NMOS".into()),
+            layer_name: "F.Cu".into(),
+            pos_mm: [0.0, 0.0],
+            rotation_deg: 0.0,
+            pad_ids: vec![1, 2, 3, 4, 5, 6, 7],
+            courtyard_local_mm: None,
+            model_refs: Vec::new(),
+            properties: BTreeMap::new(),
+            power_dissipation_w: 0.0,
+            dnp: false,
+            model_source: ModelSource::ProceduralIpc,
+        };
+        let mk_pad = |id: u32, num: &str, net_id: u32| Pad {
+            id,
+            footprint_id: 7,
+            number: num.into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect,
+            pos_mm: [0.0, 0.0],
+            size_mm: [1.0, 1.0],
+            drill_mm: None,
+            rotation_deg: 0.0,
+            layers: vec!["F.Cu".into()],
+            net_id,
+        };
+        let pads = vec![
+            mk_pad(1, "1", 1),
+            mk_pad(2, "10", 2),
+            mk_pad(3, "2", 1),
+            mk_pad(4, "5", 0),
+            mk_pad(5, "5", 3),
+            mk_pad(6, "5", 3),
+            mk_pad(7, "EP", 1),
+        ];
+        let pins = fp.logical_pins(&pads);
+        let nums: Vec<&str> = pins.iter().map(|p| p.pin_number.as_str()).collect();
+        assert_eq!(nums, vec!["1", "2", "5", "10", "EP"]);
+        assert_eq!(pins[2].pad_count, 3);
+        assert_eq!(pins[2].pad_ids, vec![4, 5, 6]);
+        assert_eq!(pins[2].net_id, 3);
     }
 }

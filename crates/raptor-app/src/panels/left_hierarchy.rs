@@ -779,12 +779,17 @@ fn draw_connectors_and_sources(
                             ui.add_space(18.0);
                             if ui.small_button(ld.waveform.label()).clicked() {
                                 ld.waveform = match ld.waveform {
-                                    LoadWaveform::Constant => LoadWaveform::Step { t_on_s: 2.0 },
+                                    LoadWaveform::Constant => LoadWaveform::Ramp { t_rise_s: 1e-3 },
+                                    LoadWaveform::Ramp { .. } => LoadWaveform::Step { t_on_s: 2.0 },
                                     LoadWaveform::Step { .. } => LoadWaveform::Pulse {
                                         period_s: 4.0,
                                         duty: 0.5,
                                     },
-                                    LoadWaveform::Pulse { .. } => LoadWaveform::Constant,
+                                    LoadWaveform::Pulse { .. } => LoadWaveform::Sine {
+                                        freq_hz: 1000.0,
+                                        offset: 0.0,
+                                    },
+                                    LoadWaveform::Sine { .. } => LoadWaveform::Constant,
                                 };
                             }
                             if conn_pin_options.len() >= 2 {

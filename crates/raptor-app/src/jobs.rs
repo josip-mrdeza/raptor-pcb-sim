@@ -1,13 +1,16 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use kicad_io::{merge_schematic_into_pcb, parse_kicad_pcb_file, parse_kicad_sch_file};
+use kicad_io::{
+    discover_and_load_schematics_for_pcb, merge_schematic_into_pcb, parse_kicad_sch_file,
+    parse_kicad_pcb_file,
+};
 use pcb_core::{
-    AppPreferences, CancellationToken, JobProgress, MaterialLibrary, PcbProject, Probe,
-    UiColorSchema,
+    AppPreferences, CancellationToken, ElementMetrics, JobProgress, MaterialLibrary, PcbProject,
+    Probe, UiColorSchema,
 };
 use pcb_mesh3d::{AssembledScene, AssemblyOptions, assemble_scene};
 use sim_engine::{
-    ComputeContext, SimFrameSnapshot, SimGrid, SolverId, ThermalConfig, VramBudget,
-    solve_coupled_thermal,
+    ComputeContext, MnaConfig, SimFrameSnapshot, SimGrid, SolverId, ThermalConfig, VramBudget,
+    solve_coupled_thermal, solve_coupled_thermal_with_mna, solve_transient_mna,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ pub enum JobEvent {
         grid: Arc<SimGrid>,
     },
     SimFrame(Box<SimFrameSnapshot>),
+    CircuitTimeSeriesReady(Arc<pcb_core::CircuitTimeSeries>),
     SimFinished {
         summary: String,
     },
@@ -179,6 +183,23 @@ impl JobManager {
                     project.source_sch_path = Some(sp);
                     project.warnings.push(format!("Merged {n} schematic symbols into PCB."));
                 }
+            } else if let Ok(Some((sch_doc, files))) =
+                discover_and_load_schematics_for_pcb(&pcb_path, &cancel)
+            {
+                let _ = tx.send(JobEvent::Progress(JobProgress::new(
+                    label,
+                    0.45,
+                    format!("Auto-loaded {} schematic sheet(s)…", files.len()),
+                )));
+                ctx.request_repaint();
+                let n = merge_schematic_into_pcb(&sch_doc, &mut project);
+                if let Some(first) = files.first() {
+                    project.source_sch_path = Some(first.clone());
+                }
+                project.warnings.push(format!(
+                    "Auto-loaded {} schematic sheet(s) ({n} symbols merged).",
+                    files.len()
+                ));
             }
 
             let _ = tx.send(JobEvent::Progress(JobProgress::new(
@@ -262,6 +283,99 @@ impl JobManager {
         let tx = self.tx.clone();
 
         thread::spawn(move || {
+            let mna_cfg = MnaConfig {
+                start_from_dc_op: prefs.sim_defaults.mna_start_from_dc_op,
+                source_rise_s: (prefs.sim_defaults.mna_source_rise_us.max(0.0) as f64) * 1e-6,
+                transient_window_s: (prefs.sim_defaults.mna_transient_window_ms > 1e-4)
+                    .then_some(prefs.sim_defaults.mna_transient_window_ms as f64 * 1e-3),
+                total_duration_s: prefs.sim_defaults.thermal_duration_s.max(0.05) as f64,
+                max_steps: prefs.sim_defaults.mna_max_steps.clamp(100, 5000) as usize,
+                ..Default::default()
+            };
+
+            // Fast standalone Transient RLC Circuit (MNA) mode — skips 3D copper/thermal rasterization.
+            if solver == SolverId::TransientCircuitMna {
+                let _ = tx.send(JobEvent::Progress(JobProgress::new(
+                    &label,
+                    0.25,
+                    "Solving transient MNA RLC circuit…",
+                )));
+                ctx.request_repaint();
+                match solve_transient_mna(&project, &mna_cfg, &cancel) {
+                    Ok(mna) => {
+                        let mut metrics = std::collections::HashMap::new();
+                        for (&fid, &p_w) in &mna.component_power_w {
+                            let eid = pcb_core::ElementId::Footprint(fid);
+                            let entry = metrics.entry(eid).or_insert_with(ElementMetrics::default);
+                            entry.power_loss_mw = Some(p_w * 1000.0);
+                            if let Some(ew) = mna.circuit_ts.elements.get(&eid) {
+                                if let Some(&(_, v)) = ew.voltage_v.last() {
+                                    entry.voltage_v = Some(v as f32);
+                                }
+                                if let Some(&(_, i)) = ew.current_a.last() {
+                                    entry.current_a = Some(i as f32);
+                                }
+                            }
+                        }
+                        let mut probe_samples = Vec::new();
+                        for pr in &probes {
+                            if !pr.enabled {
+                                continue;
+                            }
+                            // Match probe to nearest pad net voltage for quick plotting.
+                            if let Some(nearest) = project.pads.iter().min_by(|a, b| {
+                                let da = (a.pos_mm[0] - pr.position_mm[0]).hypot(a.pos_mm[1] - pr.position_mm[1]);
+                                let db = (b.pos_mm[0] - pr.position_mm[0]).hypot(b.pos_mm[1] - pr.position_mm[1]);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            }) && let Some(&v) = mna.net_voltages_v.get(&nearest.net_id)
+                            {
+                                probe_samples.push((pr.id, pcb_core::FieldQuantity::VoltageV, v as f64));
+                            }
+                        }
+                        let snap = SimFrameSnapshot {
+                            sim_time_s: mna.circuit_ts.electrical_transient_end_s,
+                            temperature_c: Arc::new(Vec::new()),
+                            voltage_v: Arc::new(Vec::new()),
+                            voltage_drop_mv: Arc::new(Vec::new()),
+                            current_a: Arc::new(Vec::new()),
+                            current_density_a_mm2: Arc::new(Vec::new()),
+                            power_density_mw_mm3: Arc::new(Vec::new()),
+                            temp_min_c: prefs.sim_defaults.thermal_ambient_c,
+                            temp_max_c: prefs.sim_defaults.thermal_ambient_c,
+                            max_drop_mv: 0.0,
+                            max_j_a_mm2: 0.0,
+                            probe_samples,
+                            element_metrics: metrics,
+                            hotpaths: Vec::new(),
+                            circuit_ts: Arc::new(mna.circuit_ts.clone()),
+                            progress: JobProgress::new(&label, 1.0, "Complete"),
+                            used_gpu: false,
+                            heatmap_dirty: false,
+                            done: true,
+                        };
+                        let summary = format!(
+                            "MNA RLC done: {} | {} steps{}",
+                            mna.circuit_ts.circuit_summary,
+                            mna.steps_executed,
+                            if mna.converged { "" } else { " (partial)" }
+                        );
+                        let _ = tx.send(JobEvent::SimFrame(Box::new(snap)));
+                        let _ = tx.send(JobEvent::SimFinished { summary });
+                    }
+                    Err(sim_engine::SimError::Cancelled) => {
+                        let _ = tx.send(JobEvent::Cancelled { label });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(JobEvent::Failed {
+                            label,
+                            error: e.to_string(),
+                        });
+                    }
+                }
+                ctx.request_repaint();
+                return;
+            }
+
             let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
             let grid = if let Some(prev) = cached_grid {
                 let _ = tx.send(JobEvent::Progress(JobProgress::new(
@@ -364,14 +478,37 @@ impl JobManager {
                 }
             });
 
-            let result = solve_coupled_thermal(&compute, &grid, &cfg, &probes, Some(&snap_tx), &cancel);
+            let result = if solver == SolverId::ElectroThermalCoupled {
+                solve_coupled_thermal_with_mna(
+                    &compute,
+                    &project,
+                    &grid,
+                    &cfg,
+                    &mna_cfg,
+                    &probes,
+                    Some(&snap_tx),
+                    &cancel,
+                )
+            } else {
+                solve_coupled_thermal(&compute, &grid, &cfg, &probes, Some(&snap_tx), &cancel)
+            };
             drop(snap_tx);
             let _ = forwarder.join();
 
             match result {
                 Ok(res) => {
+                    if let Some(mna) = res.mna.as_ref() {
+                        let _ = tx.send(JobEvent::CircuitTimeSeriesReady(Arc::new(
+                            mna.circuit_ts.clone(),
+                        )));
+                    }
+                    let mna_note = res
+                        .mna
+                        .as_ref()
+                        .map(|m| format!(" | MNA: {} steps", m.steps_executed))
+                        .unwrap_or_default();
                     let summary = format!(
-                        "Completed ({}): T = {:.1}–{:.1} °C | {} steps | dt = {:.4} s",
+                        "Completed ({}{mna_note}): T = {:.1}–{:.1} °C | {} steps | dt = {:.4} s",
                         if res.used_gpu { "GPU" } else { "CPU" },
                         res.min_temp_c,
                         res.max_temp_c,

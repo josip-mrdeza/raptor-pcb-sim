@@ -17,6 +17,13 @@ pub enum LoadWaveform {
         period_s: f32,
         duty: f32,
     },
+    Ramp {
+        t_rise_s: f32,
+    },
+    Sine {
+        freq_hz: f32,
+        offset: f32,
+    },
 }
 
 impl LoadWaveform {
@@ -32,12 +39,19 @@ impl LoadWaveform {
             }
             LoadWaveform::Pulse { period_s, duty } => {
                 let p = period_s.max(1e-6);
-                let phase = (t_s / p).fract();
+                let phase = (t_s / p).rem_euclid(1.0);
                 if phase < duty.clamp(0.0, 1.0) {
                     1.0
                 } else {
                     0.0
                 }
+            }
+            LoadWaveform::Ramp { t_rise_s } => {
+                let tr = t_rise_s.max(1e-9);
+                (t_s / tr).clamp(0.0, 1.0)
+            }
+            LoadWaveform::Sine { freq_hz, offset } => {
+                offset + (std::f32::consts::TAU * freq_hz * t_s).sin()
             }
         }
     }
@@ -47,6 +61,8 @@ impl LoadWaveform {
             LoadWaveform::Constant => "Constant",
             LoadWaveform::Step { .. } => "Step",
             LoadWaveform::Pulse { .. } => "Pulse",
+            LoadWaveform::Ramp { .. } => "Ramp",
+            LoadWaveform::Sine { .. } => "Sine",
         }
     }
 }
@@ -62,6 +78,8 @@ pub struct VoltageSource {
     pub pad_id: Option<u32>,
     pub voltage_v: f32,
     pub series_resistance_ohm: f32,
+    #[serde(default)]
+    pub waveform: LoadWaveform,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -350,6 +368,7 @@ impl BoundaryConditions {
                         pad_id: anchor_pad.map(|p| p.id),
                         voltage_v: 0.0,
                         series_resistance_ohm: 0.0,
+                        waveform: LoadWaveform::Constant,
                         enabled: true,
                     });
                 }
@@ -469,6 +488,7 @@ impl BoundaryConditions {
                         pad_id: source_pad.map(|p| p.id),
                         voltage_v: guessed_v,
                         series_resistance_ohm: 0.0,
+                        waveform: LoadWaveform::Constant,
                         enabled: true,
                     });
 

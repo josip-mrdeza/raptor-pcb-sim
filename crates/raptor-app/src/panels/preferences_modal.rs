@@ -261,6 +261,21 @@ fn draw_compute_tab(app: &mut RaptorApp, ui: &mut Ui, ctx: &egui::Context) {
         "2-Way Electro-Thermal Coupling (σ(T))",
     );
     ui.separator();
+    ui.label(RichText::new("Transient RLC Circuit Solver (MNA)").strong());
+    ui.checkbox(
+        &mut app.prefs.sim_defaults.mna_start_from_dc_op,
+        "Start from DC Operating Point (pre-charged steady state)",
+    )
+    .on_hover_text("Unchecked = Zero-State Inrush so RC/RL/LC startup curves appear immediately.");
+    ui.add(
+        egui::Slider::new(&mut app.prefs.sim_defaults.mna_source_rise_us, 0.0..=500.0)
+            .text("Source Rise Time [µs]"),
+    );
+    ui.add(
+        egui::Slider::new(&mut app.prefs.sim_defaults.mna_transient_window_ms, 0.0..=500.0)
+            .text("RLC Window [ms] (0 = Auto)"),
+    );
+    ui.separator();
     ui.label(RichText::new("KiCad 3D Model Search Paths").strong());
     let mut del_idx = None;
     for (idx, p) in app.prefs.kicad_3d_search_paths.iter_mut().enumerate() {

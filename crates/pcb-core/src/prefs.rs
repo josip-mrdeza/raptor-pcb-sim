@@ -48,6 +48,14 @@ impl ComputeBackendPref {
     }
 }
 
+fn default_mna_source_rise_us() -> f32 {
+    10.0
+}
+
+fn default_mna_max_steps() -> u32 {
+    1200
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimDefaults {
     pub cell_size_mm: f32,
@@ -62,6 +70,18 @@ pub struct SimDefaults {
     pub coupling_interval_s: f32,
     pub sample_interval_s: f32,
     pub default_probe_radius_mm: f32,
+    /// When `false` (default), MNA starts from zero-state inrush so RC/RL/LC startup curves appear immediately.
+    #[serde(default)]
+    pub mna_start_from_dc_op: bool,
+    /// Smooth startup rise time [µs] for voltage sources during transient MNA runs.
+    #[serde(default = "default_mna_source_rise_us")]
+    pub mna_source_rise_us: f32,
+    /// Electrical transient window [ms]; `0.0` = auto-detect from circuit τ.
+    #[serde(default)]
+    pub mna_transient_window_ms: f32,
+    /// Maximum adaptive MNA timesteps per simulation run.
+    #[serde(default = "default_mna_max_steps")]
+    pub mna_max_steps: u32,
 }
 
 impl Default for SimDefaults {
@@ -79,6 +99,10 @@ impl Default for SimDefaults {
             coupling_interval_s: 5.0,
             sample_interval_s: 0.5,
             default_probe_radius_mm: 2.5,
+            mna_start_from_dc_op: false,
+            mna_source_rise_us: default_mna_source_rise_us(),
+            mna_transient_window_ms: 0.0,
+            mna_max_steps: default_mna_max_steps(),
         }
     }
 }
