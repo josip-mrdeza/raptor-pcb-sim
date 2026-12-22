@@ -13,6 +13,19 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - **Spatial Probes & Side-Menu Time Graphs:** Layer-locked 2D disk or 3D sphere probes with strict radius filtering, sub-cell interpolation, color-coded `egui_plot` time-series charts, LTTB downsampling, and CSV export.
 - **Editable JSON Color Schema & Presets:** Material Design 3 Dark theme with purple accents by default, stored as human-readable hex strings inside portable `raptor_presets.json` next to the app directory (with `%APPDATA%` fallback).
 
+## Completed Features (Phase 1 MVP Progress)
+
+### `pcb-core` — Canonical IR, Probes, Color Schema & Presets
+- Right-handed Z-up canonical `PcbProject` IR (stackup, copper layers, traces, arcs, vias, zones, footprints, pads, embedded assets, materials, boundary conditions).
+- Spatial `Probe` (`LayerDisk` / `Sphere3D`) with `TimeSeriesBuffer`, LTTB downsampling, and RFC-4180 CSV export.
+- Fully editable `UiColorSchema` (hex strings with partial JSON override support) and portable `raptor_presets.json` with atomic writes and `%APPDATA%` fallback.
+
+### `kicad-io` — KiCad 10 Parser & Demo Board (`feat/kicad-io`)
+- Cooperative-cancellable S-expression parser supporting KiCad 7–10 `.kicad_pcb` and `.kicad_sch` files.
+- KiCad 10 `(embedded_files ...)` Base64 + ZSTD decompression with SHA-256 verification and `kicad-embed://` URI mapping.
+- Full stackup Z-coordinate extraction, `Edge.Cuts` contour chaining (with cutouts), rotated footprint-to-board pad transforms, copper zone `filled_polygon` extraction, and schematic value/TDP/property merging.
+- Includes `samples/buck_regulator_demo.kicad_pcb` + `.kicad_sch`: a 4-layer 60×40 mm 24V→5V/4A buck converter with thermal vias and a deliberate 0.35 mm bottleneck trace for IR drop, current crowding, and thermal validation.
+
 ## Workspace Layout
 
 | Crate | Responsibility |
