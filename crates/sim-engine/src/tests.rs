@@ -594,3 +594,64 @@ fn test_ir_drop_unassigned_net_zero_never_shorts_across_board() {
     );
     assert_eq!(res.max_j_a_mm2, 0.0);
 }
+
+#[test]
+fn test_probe_gather_plan_matches_evaluate_probes() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let mut grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.5,
+        VramBudget {
+            budget_bytes: 512 * 1024 * 1024,
+        },
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+    let field: Vec<f32> = (0..grid.cell_count())
+        .map(|i| 25.0 + (i % grid.nx) as f32 * 0.15 + ((i / grid.nx) % grid.ny) as f32 * 0.25)
+        .collect();
+    grid.copper_mask.fill(1);
+
+    let cx = grid.origin_mm[0] + 0.5 * grid.nx as f32 * grid.cell_size_mm;
+    let cy = grid.origin_mm[1] + 0.5 * grid.ny as f32 * grid.cell_size_mm;
+    let probes = vec![
+        Probe {
+            id: 1,
+            name: "DiskPeak".into(),
+            position_mm: [cx, cy, grid.layer_z_mm[0]],
+            radius_mm: 2.5,
+            scope: ProbeScope::LayerDisk { copper_layer_idx: 0 },
+            aggregation: ProbeAggregation::PeakMax,
+            enabled: true,
+            color: HexColor::from_rgb(255, 0, 0),
+        },
+        Probe {
+            id: 2,
+            name: "SubCellBilinear".into(),
+            position_mm: [cx + 0.13, cy - 0.17, grid.layer_z_mm[0]],
+            radius_mm: 0.05,
+            scope: ProbeScope::LayerDisk { copper_layer_idx: 0 },
+            aggregation: ProbeAggregation::Mean,
+            enabled: true,
+            color: HexColor::from_rgb(0, 255, 0),
+        },
+    ];
+
+    let direct = crate::probe_eval::evaluate_probes(&grid, &field, &probes, false);
+    let plan = crate::probe_eval::ProbeGatherPlan::build(&grid, &probes, false);
+    let gathered: Vec<f32> = plan.flat_indices.iter().map(|&idx| field[idx as usize]).collect();
+    let from_plan = plan.evaluate_from_gathered(&gathered);
+
+    assert_eq!(direct.len(), from_plan.len());
+    for ((id_a, val_a), (id_b, val_b)) in direct.iter().zip(from_plan.iter()) {
+        assert_eq!(id_a, id_b);
+        assert!(
+            (val_a - val_b).abs() < 1e-12,
+            "probe {id_a} mismatch: direct={val_a} vs plan={val_b}"
+        );
+    }
+}
