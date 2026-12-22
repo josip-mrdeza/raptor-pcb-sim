@@ -284,10 +284,7 @@ pub(crate) fn rasterize_layers_gpu(
     let device = &gpu.device;
     let queue = &gpu.queue;
 
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("pcb_grid_rasterize"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/rasterize.wgsl").into()),
-    });
+    let shader = gpu.cached_shader("pcb_grid_rasterize", include_str!("shaders/rasterize.wgsl"));
 
     let uniform = GridUniform {
         origin_mm: min_xy,

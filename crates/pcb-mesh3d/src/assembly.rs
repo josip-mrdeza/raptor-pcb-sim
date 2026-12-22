@@ -12,6 +12,47 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
+
+type DiskMeshCacheEntry = (u64, u64, Arc<MeshData>);
+
+/// Process-wide 3D model cache keyed by `(disk_path, mtime_secs_nanos, file_len)`.
+/// Prevents re-reading and re-parsing identical KiCad `.wrl`/`.glb`/`.obj`/`.stl` files
+/// across repeated footprints on a board, `Rebuild 3D`, and reopening boards.
+fn disk_model_cache() -> &'static RwLock<HashMap<PathBuf, DiskMeshCacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, DiskMeshCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn load_disk_mesh_cached(disk_path: &Path) -> Option<Arc<MeshData>> {
+    let meta = fs::metadata(disk_path).ok()?;
+    let len = meta.len();
+    let mtime_key = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs().wrapping_mul(1_000_000_000).wrapping_add(d.subsec_nanos() as u64))
+        .unwrap_or(0);
+
+    if let Ok(guard) = disk_model_cache().read()
+        && let Some((cached_mtime, cached_len, mesh)) = guard.get(disk_path)
+        && *cached_mtime == mtime_key
+        && *cached_len == len
+    {
+        return Some(Arc::clone(mesh));
+    }
+
+    let bytes = fs::read(disk_path).ok()?;
+    let mesh = Arc::new(load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes).ok()?);
+    if let Ok(mut guard) = disk_model_cache().write() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(disk_path.to_path_buf(), (mtime_key, len, Arc::clone(&mesh)));
+    }
+    Some(mesh)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyOptions {
@@ -38,26 +79,57 @@ pub fn assemble_scene(
     // Combine user-configured search paths with auto-discovered KiCad 3D libraries (deduplicated).
     let effective_paths = build_effective_search_paths(&options.search_paths);
 
-    // Resolve each footprint's mesh in parallel (with cancellation checks).
-    let resolved: Result<Vec<(FootprintMeshResolved, u32)>, CancelledError> = project
-        .footprints
-        .par_iter()
-        .map(|fp| {
-            cancel.check()?;
-            let res = resolve_footprint_mesh(fp, project, &effective_paths);
-            Ok((res, fp.id))
-        })
-        .collect();
-    let resolved = resolved?;
+    // Pre-deduplicate footprints by identical 3D model signature BEFORE parallel parsing,
+    // so e.g. 40 identical 0805 resistors only resolve/parse their VRML/IPC mesh once.
+    let mut group_map: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut representatives: Vec<(String, usize)> = Vec::new();
+    for (idx, fp) in project.footprints.iter().enumerate() {
+        let model_sig = fp
+            .model_refs
+            .first()
+            .map(|m| {
+                format!(
+                    "{}:{:.3},{:.3},{:.3}:{:.2},{:.2},{:.2}:{:.3},{:.3},{:.3}",
+                    m.path,
+                    m.offset_mm[0],
+                    m.offset_mm[1],
+                    m.offset_mm[2],
+                    m.rotate_deg[0],
+                    m.rotate_deg[1],
+                    m.rotate_deg[2],
+                    m.scale[0],
+                    m.scale[1],
+                    m.scale[2]
+                )
+            })
+            .unwrap_or_default();
+        let ref_prefix = fp.reference.chars().next().unwrap_or('X');
+        let group_key = format!("{}|{}|{}", fp.library_id, model_sig, ref_prefix);
+        let entry = group_map.entry(group_key.clone()).or_default();
+        if entry.is_empty() {
+            representatives.push((group_key, idx));
+        }
+        entry.push(idx);
+    }
+
+    // Resolve each unique footprint group in parallel (with cancellation checks).
+    let resolved_groups: Result<Vec<(String, FootprintMeshResolved)>, CancelledError> =
+        representatives
+            .par_iter()
+            .map(|(gkey, fp_idx)| {
+                cancel.check()?;
+                let fp = &project.footprints[*fp_idx];
+                let res = resolve_footprint_mesh(fp, project, &effective_paths);
+                Ok((gkey.clone(), res))
+            })
+            .collect();
+    let resolved_groups = resolved_groups?;
 
     let mut component_meshes: Vec<MeshData> = Vec::new();
     let mut mesh_cache: HashMap<String, usize> = HashMap::new();
-    let mut instances: Vec<ModelInstance> = Vec::with_capacity(resolved.len());
+    let mut instances: Vec<ModelInstance> = Vec::with_capacity(project.footprints.len());
 
-    for (res, fp_id) in resolved {
-        let Some(fp) = project.footprints.iter().find(|f| f.id == fp_id) else {
-            continue;
-        };
+    for (gkey, res) in resolved_groups {
         // Skip solid body instances for mounting holes (already cut through the substrate).
         if res.mesh.is_empty() {
             continue;
@@ -66,50 +138,56 @@ pub fn assemble_scene(
             idx
         } else {
             let idx = component_meshes.len();
-            component_meshes.push(res.mesh);
+            component_meshes.push((*res.mesh).clone());
             mesh_cache.insert(res.cache_key, idx);
             idx
         };
 
-        let is_bottom = fp.layer_name == "B.Cu";
-        // Mount flush on top of outer solder pads (pads top at total_t + 0.048 / bottom at -0.048).
-        let z_mount = if is_bottom { -0.049 } else { total_t + 0.049 };
-        let flip = if is_bottom {
-            Quat::from_rotation_x(std::f32::consts::PI)
-        } else {
-            Quat::IDENTITY
-        };
-        let rot_z = Quat::from_rotation_z(fp.rotation_deg.to_radians());
-        let transform = Mat4::from_translation(Vec3::new(fp.pos_mm[0], fp.pos_mm[1], z_mount))
-            * Mat4::from_quat(rot_z * flip)
-            * res.extra_local_xform;
-
-        // Compute world-space AABB for BVH ray picking.
         let (lmin, lmax) = component_meshes[mesh_idx].local_bounds();
-        let mut wmin = Vec3::splat(f32::INFINITY);
-        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-        for sx in [lmin[0], lmax[0]] {
-            for sy in [lmin[1], lmax[1]] {
-                for sz in [lmin[2], lmax[2]] {
-                    let wp = transform.transform_point3(Vec3::new(sx, sy, sz));
-                    wmin = wmin.min(wp);
-                    wmax = wmax.max(wp);
+        let Some(fp_indices) = group_map.get(&gkey) else {
+            continue;
+        };
+        for &fp_idx in fp_indices {
+            let fp = &project.footprints[fp_idx];
+            let is_bottom = fp.layer_name == "B.Cu";
+            // Mount flush on top of outer solder pads (pads top at total_t + 0.048 / bottom at -0.048).
+            let z_mount = if is_bottom { -0.049 } else { total_t + 0.049 };
+            let flip = if is_bottom {
+                Quat::from_rotation_x(std::f32::consts::PI)
+            } else {
+                Quat::IDENTITY
+            };
+            let rot_z = Quat::from_rotation_z(fp.rotation_deg.to_radians());
+            let transform = Mat4::from_translation(Vec3::new(fp.pos_mm[0], fp.pos_mm[1], z_mount))
+                * Mat4::from_quat(rot_z * flip)
+                * res.extra_local_xform;
+
+            // Compute world-space AABB for BVH ray picking.
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            for sx in [lmin[0], lmax[0]] {
+                for sy in [lmin[1], lmax[1]] {
+                    for sz in [lmin[2], lmax[2]] {
+                        let wp = transform.transform_point3(Vec3::new(sx, sy, sz));
+                        wmin = wmin.min(wp);
+                        wmax = wmax.max(wp);
+                    }
                 }
             }
-        }
-        if wmin.is_finite() {
-            pick_bounds.push((ElementId::Footprint(fp.id), wmin.to_array(), wmax.to_array()));
-        }
+            if wmin.is_finite() {
+                pick_bounds.push((ElementId::Footprint(fp.id), wmin.to_array(), wmax.to_array()));
+            }
 
-        instances.push(ModelInstance {
-            mesh_idx,
-            transform,
-            element_id: ElementId::Footprint(fp.id),
-            tint: [1.0, 1.0, 1.0, 1.0],
-            layer_name: fp.layer_name.clone(),
-            net_id: 0,
-            source: res.source,
-        });
+            instances.push(ModelInstance {
+                mesh_idx,
+                transform,
+                element_id: ElementId::Footprint(fp.id),
+                tint: [1.0, 1.0, 1.0, 1.0],
+                layer_name: fp.layer_name.clone(),
+                net_id: 0,
+                source: res.source,
+            });
+        }
     }
 
     let mut zone_shapes: HashMap<u32, ZonePickShape> = HashMap::new();
@@ -165,7 +243,7 @@ fn build_effective_search_paths(user_paths: &[String]) -> Vec<String> {
 
 struct FootprintMeshResolved {
     cache_key: String,
-    mesh: MeshData,
+    mesh: Arc<MeshData>,
     source: ModelSource,
     extra_local_xform: Mat4,
 }
@@ -201,7 +279,7 @@ fn resolve_footprint_mesh(
     {
         return FootprintMeshResolved {
             cache_key: "hole:empty".to_string(),
-            mesh: MeshData::default(),
+            mesh: Arc::new(MeshData::default()),
             source: ModelSource::ProceduralIpc,
             extra_local_xform: Mat4::IDENTITY,
         };
@@ -216,15 +294,14 @@ fn resolve_footprint_mesh(
         {
             return FootprintMeshResolved {
                 cache_key: format!("embed:{}", asset.name),
-                mesh,
+                mesh: Arc::new(mesh),
                 source: ModelSource::Embedded,
                 extra_local_xform: extra,
             };
         }
 
         if let Some(disk_path) = find_model_file_on_disk(&mref.path, project, search_paths)
-            && let Ok(bytes) = fs::read(&disk_path)
-            && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
+            && let Some(mesh) = load_disk_mesh_cached(&disk_path)
         {
             return FootprintMeshResolved {
                 cache_key: format!("file:{}", disk_path.display()),
@@ -247,8 +324,7 @@ fn resolve_footprint_mesh(
                     for ext in ["wrl", "glb", "gltf", "obj", "stl"] {
                         let cand = shape_dir.join(format!("{fp_name}.{ext}"));
                         if cand.is_file()
-                            && let Ok(bytes) = fs::read(&cand)
-                            && let Ok(mesh) = load_mesh_from_bytes(&cand.to_string_lossy(), &bytes)
+                            && let Some(mesh) = load_disk_mesh_cached(&cand)
                         {
                             return FootprintMeshResolved {
                                 cache_key: format!("file:{}", cand.display()),
@@ -273,8 +349,7 @@ fn resolve_footprint_mesh(
                         && let Some(mref) = extract_first_model_ref(&text)
                         && let Some(disk_path) =
                             find_model_file_on_disk(&mref.path, project, search_paths)
-                        && let Ok(bytes) = fs::read(&disk_path)
-                        && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
+                        && let Some(mesh) = load_disk_mesh_cached(&disk_path)
                     {
                         return FootprintMeshResolved {
                             cache_key: format!("file:{}", disk_path.display()),
@@ -293,8 +368,7 @@ fn resolve_footprint_mesh(
                     continue;
                 }
                 if let Some(disk_path) = find_fuzzy_shape_in_dir(&shape_dir, fp_name)
-                    && let Ok(bytes) = fs::read(&disk_path)
-                    && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
+                    && let Some(mesh) = load_disk_mesh_cached(&disk_path)
                 {
                     return FootprintMeshResolved {
                         cache_key: format!("file:{}", disk_path.display()),
@@ -315,7 +389,7 @@ fn resolve_footprint_mesh(
             fp.library_id,
             fp.reference.chars().next().unwrap_or('X')
         ),
-        mesh,
+        mesh: Arc::new(mesh),
         source,
         extra_local_xform: Mat4::IDENTITY,
     }

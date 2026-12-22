@@ -817,14 +817,9 @@ impl GpuThermalState {
         let queue = gpu.queue.clone();
         let n = grid.cell_count();
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermal_implicit_rb"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/thermal.wgsl").into()),
-        });
-        let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("thermal_reduce"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/thermal_reduce.wgsl").into()),
-        });
+        let shader = gpu.cached_shader("thermal_implicit_rb", include_str!("shaders/thermal.wgsl"));
+        let reduce_shader =
+            gpu.cached_shader("thermal_reduce", include_str!("shaders/thermal_reduce.wgsl"));
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("thermal_bgl"),

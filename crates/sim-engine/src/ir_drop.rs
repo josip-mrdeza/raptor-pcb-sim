@@ -330,14 +330,9 @@ impl GpuIrDropState {
         let n = grid.cell_count();
         let cu_u32: Vec<u32> = grid.copper_mask.par_iter().map(|&m| m as u32).collect();
 
-        let sor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ir_drop_rb_sor"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ir_drop.wgsl").into()),
-        });
-        let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ir_drop_reduce"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ir_reduce.wgsl").into()),
-        });
+        let sor_shader = gpu.cached_shader("ir_drop_rb_sor", include_str!("shaders/ir_drop.wgsl"));
+        let reduce_shader =
+            gpu.cached_shader("ir_drop_reduce", include_str!("shaders/ir_reduce.wgsl"));
 
         let sor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ir_drop_bgl"),

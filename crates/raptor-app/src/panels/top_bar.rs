@@ -21,8 +21,71 @@ pub fn draw_top_bar(app: &mut RaptorApp, ui: &mut Ui) {
         );
         ui.separator();
 
-        if ui.button("Open PCB").clicked() {
-            app.dialog_open_pcb(ui.ctx());
+        // Split "Open PCB" + "▾" Recents menu
+        let mut open_recent: Option<std::path::PathBuf> = None;
+        let mut clear_recents = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if ui.button("Open PCB").clicked() {
+                app.dialog_open_pcb(ui.ctx());
+            }
+            ui.menu_button("▾", |ui| {
+                ui.label(RichText::new("Recent PCBs").small().strong().color(accent_sec));
+                ui.separator();
+                if app.prefs.recent_pcbs.is_empty() {
+                    ui.label(RichText::new("No recent boards yet.").small().color(text_muted));
+                } else {
+                    for path in &app.prefs.recent_pcbs {
+                        let exists = path.is_file();
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("board.kicad_pcb");
+                        let parent = path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        let label = if parent.is_empty() {
+                            fname.to_string()
+                        } else {
+                            format!("{fname}  ({parent})")
+                        };
+                        let resp = ui.add_enabled(
+                            exists,
+                            egui::Button::new(if exists {
+                                RichText::new(label)
+                            } else {
+                                RichText::new(format!("{label} [missing]")).color(text_muted)
+                            }),
+                        );
+                        if resp
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            open_recent = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(RichText::new("Clear Recents").small().color(text_muted))
+                        .clicked()
+                    {
+                        clear_recents = true;
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Open a recently loaded .kicad_pcb file");
+        });
+        if let Some(path) = open_recent {
+            app.open_pcb_path(path, ui.ctx());
+        }
+        if clear_recents {
+            app.prefs.recent_pcbs.clear();
+            app.save_prefs();
         }
         if ui.button("Attach .kicad_sch").clicked() {
             app.dialog_attach_sch(ui.ctx());

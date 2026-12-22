@@ -26,32 +26,35 @@ pub fn format_eta(eta_seconds: Option<f32>) -> String {
 
 pub fn draw_status_bar(app: &mut RaptorApp, ui: &mut Ui) {
     let muted = hex_to_color32(app.prefs.ui_colors.text_muted);
-    let accent = hex_to_color32(app.prefs.ui_colors.accent_primary);
+    let accent_active = hex_to_color32(app.prefs.ui_colors.accent_active);
     let err = hex_to_color32(app.prefs.ui_colors.status_error);
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&app.status_msg).small());
-
         if let Some(prog) = &app.jobs.progress {
-            let pct = (prog.fraction * 100.0).clamp(0.0, 100.0);
+            let frac = prog.fraction.clamp(0.0, 1.0);
+            let pct = frac * 100.0;
             let eta = format_eta(prog.eta_seconds);
-            ui.separator();
             ui.add(
-                ProgressBar::new(prog.fraction)
-                    .desired_width(280.0)
-                    .fill(accent)
+                ProgressBar::new(frac)
+                    .desired_width(185.0)
+                    .desired_height(15.0)
+                    .fill(accent_active)
                     .animate(true)
-                    .text(format!("{pct:.0}%  •  {}  •  {eta}", prog.detail)),
+                    .text(RichText::new(format!("{pct:.0}%  •  {eta}")).small().monospace()),
             )
-            .on_hover_text(format!("{} ({pct:.1}%) — {eta}", prog.stage));
+            .on_hover_text(format!("{} ({pct:.1}%)\n{}\n{eta}", prog.stage, prog.detail));
+
             if ui
-                .small_button(RichText::new("Cancel").color(err))
+                .small_button(RichText::new("Cancel").small().color(err))
                 .clicked()
             {
                 app.jobs.cancel_active();
             }
+            ui.separator();
         }
 
+        // Right-aligned FPS & 3D hover coordinates first in a nested right-to-left layout,
+        // leaving the remaining width for a clean truncated status label that never overlaps.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{:.0} FPS", app.fps_smooth))
@@ -68,6 +71,10 @@ pub fn draw_status_bar(app: &mut RaptorApp, ui: &mut Ui) {
                         .color(muted),
                 );
             }
+            ui.separator();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&app.status_msg).small()).truncate());
+            });
         });
     });
 }

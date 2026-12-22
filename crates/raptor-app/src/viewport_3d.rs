@@ -23,6 +23,8 @@ pub struct SourceMarker {
 /// Pre-mapped RGBA heatmap image ready to upload cleanly to `Rgba8Unorm` texture.
 #[derive(Debug, Clone)]
 pub struct HeatmapOverlay {
+    /// Monotonic version tag so `ViewportGpuState` only uploads to VRAM when the overlay actually changes.
+    pub version: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -104,6 +106,8 @@ pub struct ViewportGpuState {
     scene_version: u64,
     layer_meshes: Vec<UploadedLayerMesh>,
     comp_meshes: Vec<GpuMesh>,
+    /// Cached `(heatmap_version, texture_view, quad_vb)` so static heatmaps aren't re-uploaded every frame.
+    hm_cache: Option<(u64, wgpu::TextureView, wgpu::Buffer)>,
 }
 
 impl ViewportGpuState {
@@ -357,6 +361,7 @@ impl ViewportGpuState {
             scene_version: 0,
             layer_meshes: Vec::new(),
             comp_meshes: Vec::new(),
+            hm_cache: None,
         }
     }
 
@@ -881,28 +886,52 @@ impl CallbackTrait for PcbViewportCallback {
             ));
         }
 
-        // Optional heatmap quad (uses exact hm.z_mm without double offset)
-        let hm_draw = self.heatmap.as_ref().map(|hm| {
-            let tex = device.create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("hm_tex"),
-                    size: wgpu::Extent3d {
-                        width: hm.width.max(1),
-                        height: hm.height.max(1),
-                        depth_or_array_layers: 1,
+        // Optional heatmap quad: reuse GPU texture & quad VB whenever `hm.version` is unchanged.
+        let hm_draw = if let Some(hm) = self.heatmap.as_ref() {
+            let needs_upload = state
+                .hm_cache
+                .as_ref()
+                .is_none_or(|(ver, _, _)| *ver != hm.version);
+            if needs_upload {
+                let tex = device.create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("hm_tex"),
+                        size: wgpu::Extent3d {
+                            width: hm.width.max(1),
+                            height: hm.height.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &hm.rgba,
-            );
-            let tv = tex.create_view(&Default::default());
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &hm.rgba,
+                );
+                let tv = tex.create_view(&Default::default());
+                let [x0, y0] = hm.min_xy;
+                let [x1, y1] = hm.max_xy;
+                let z = hm.z_mm;
+                let verts = [
+                    HmVertex { pos: [x0, y0, z], uv: [0.0, 0.0] },
+                    HmVertex { pos: [x1, y0, z], uv: [1.0, 0.0] },
+                    HmVertex { pos: [x1, y1, z], uv: [1.0, 1.0] },
+                    HmVertex { pos: [x0, y0, z], uv: [0.0, 0.0] },
+                    HmVertex { pos: [x1, y1, z], uv: [1.0, 1.0] },
+                    HmVertex { pos: [x0, y1, z], uv: [0.0, 1.0] },
+                ];
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hm_vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                state.hm_cache = Some((hm.version, tv, vb));
+            }
+            let (_, tv, vb) = state.hm_cache.as_ref().unwrap();
             let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("hm_u"),
                 contents: bytemuck::bytes_of(&HmUniform {
@@ -917,28 +946,15 @@ impl CallbackTrait for PcbViewportCallback {
                 layout: &state.hm_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tv) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tv) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&state.hm_sampler) },
                 ],
             });
-            let [x0, y0] = hm.min_xy;
-            let [x1, y1] = hm.max_xy;
-            let z = hm.z_mm;
-            let verts = [
-                HmVertex { pos: [x0, y0, z], uv: [0.0, 0.0] },
-                HmVertex { pos: [x1, y0, z], uv: [1.0, 0.0] },
-                HmVertex { pos: [x1, y1, z], uv: [1.0, 1.0] },
-                HmVertex { pos: [x0, y0, z], uv: [0.0, 0.0] },
-                HmVertex { pos: [x1, y1, z], uv: [1.0, 1.0] },
-                HmVertex { pos: [x0, y1, z], uv: [0.0, 1.0] },
-            ];
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("hm_vb"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            (vb, bg, ub)
-        });
+            Some((vb.clone(), bg, ub))
+        } else {
+            state.hm_cache = None;
+            None
+        };
 
         // Execute offscreen 4x MSAA Z-buffered 3D render pass, resolving into color_view
         let msaa_view = state.msaa_color_view.as_ref().unwrap();

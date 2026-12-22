@@ -828,3 +828,36 @@ fn test_trace_current_a_measurement_accuracy() {
         "expected physically plausible trace current on buck demo, got {max_trace_i:.3} A"
     );
 }
+
+#[test]
+fn test_sim_grid_geometry_fingerprint_and_remap_boundaries_parity() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let mut project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let mats = MaterialLibrary::default_engineering();
+    let cancel = CancellationToken::new();
+
+    let fp_before = SimGrid::geometry_fingerprint(&project, 0.25, budget.budget_bytes);
+    let mut cached = SimGrid::build(&project, &mats, 0.25, budget, &cancel).expect("build grid");
+
+    // Mutate only boundary conditions (current load & footprint TDP) — geometry fingerprint must stay identical.
+    if let Some(ld) = project.boundary_conditions.current_loads.first_mut() {
+        ld.current_a *= 2.0;
+    }
+    if let Some(fp) = project.footprints.first_mut() {
+        fp.power_dissipation_w += 1.5;
+    }
+    let fp_after = SimGrid::geometry_fingerprint(&project, 0.25, budget.budget_bytes);
+    assert_eq!(fp_before, fp_after, "boundary-only edits must not invalidate geometry cache");
+
+    cached.remap_boundaries(&project);
+    let fresh = SimGrid::build(&project, &mats, 0.25, budget, &cancel).expect("fresh build");
+
+    assert_eq!(cached.boundaries.dirichlet_cells, fresh.boundaries.dirichlet_cells);
+    assert_eq!(cached.boundaries.current_injections, fresh.boundaries.current_injections);
+    assert_eq!(cached.boundaries.component_power_w, fresh.boundaries.component_power_w);
+}
