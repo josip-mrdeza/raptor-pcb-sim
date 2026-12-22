@@ -49,7 +49,7 @@ impl ComputeBackendPref {
 }
 
 fn default_mna_source_rise_us() -> f32 {
-    10.0
+    500.0
 }
 
 fn default_mna_max_steps() -> u32 {

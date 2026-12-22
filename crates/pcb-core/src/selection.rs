@@ -34,6 +34,8 @@ pub struct ElementMetrics {
     pub voltage_v: Option<f32>,
     pub voltage_drop_mv: Option<f32>,
     pub current_a: Option<f32>,
+    #[serde(default)]
+    pub peak_current_a: Option<f32>,
     pub current_density_a_mm2: Option<f32>,
     pub temp_c: Option<f32>,
     pub power_loss_mw: Option<f32>,
