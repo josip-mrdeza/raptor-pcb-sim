@@ -157,6 +157,14 @@ pub fn draw_top_bar(app: &mut RaptorApp, ui: &mut Ui) {
         ui.toggle_value(&mut app.probe_place_mode, "⊕ Place Probe")
             .on_hover_text("Click anywhere on the 3D PCB to drop a radius-filtered probe");
         ui.toggle_value(&mut app.prefs.visual_settings.auto_ghost_on_heatmap, "Ghost Heatmap");
+        let sync_hover = match &app.live_sync_addr {
+            Some(addr) => format!(
+                "Auto-reload PCB/SCH on disk change & accept live sync pushes from raptor-mcp on http://{addr}"
+            ),
+            None => "Auto-reload PCB/SCH on disk change (loopback port busy)".to_string(),
+        };
+        ui.toggle_value(&mut app.hot_reload_enabled, "Live Sync")
+            .on_hover_text(sync_hover);
 
         if ui.small_button("Iso").clicked() {
             app.apply_camera_preset(CameraPreset::Iso);
