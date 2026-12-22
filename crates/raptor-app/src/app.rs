@@ -1155,8 +1155,25 @@ impl RaptorApp {
             eid: ElementId,
             pos_3d: glam::Vec3,
             current_a: f32,
+            is_peak: bool,
             is_selected: bool,
         }
+
+        let pick_callout_current = |m: &ElementMetrics, is_selected: bool| -> Option<(f32, bool)> {
+            let settled = m.current_a.unwrap_or(0.0).abs();
+            if settled >= 0.01 {
+                return Some((settled, false));
+            }
+            if let Some(pk) = m.peak_current_a
+                && pk >= 0.05
+            {
+                return Some((pk, true));
+            }
+            if is_selected && m.current_a.is_some() {
+                return Some((settled, false));
+            }
+            None
+        };
 
         let mut cands: Vec<TraceCallout> = Vec::new();
         for seg in &proj.segments {
@@ -1168,10 +1185,10 @@ impl RaptorApp {
             let Some(m) = self.element_metrics.get(&eid) else {
                 continue;
             };
-            let Some(cur_a) = m.current_a else {
+            let Some((cur_a, is_peak)) = pick_callout_current(m, is_selected) else {
                 continue;
             };
-            if !is_selected && (cur_a < 0.01 || seg.length_mm() < 0.35) {
+            if !is_selected && seg.length_mm() < 0.35 {
                 continue;
             }
             let mid = [
@@ -1183,6 +1200,7 @@ impl RaptorApp {
                 eid,
                 pos_3d: glam::Vec3::from_array(mid),
                 current_a: cur_a,
+                is_peak,
                 is_selected,
             });
         }
@@ -1195,17 +1213,15 @@ impl RaptorApp {
             let Some(m) = self.element_metrics.get(&eid) else {
                 continue;
             };
-            let Some(cur_a) = m.current_a else {
+            let Some((cur_a, is_peak)) = pick_callout_current(m, is_selected) else {
                 continue;
             };
-            if !is_selected && cur_a < 0.01 {
-                continue;
-            }
             let mid = [arc.mid_mm[0], arc.mid_mm[1], z_for_layer(&arc.layer_name)];
             cands.push(TraceCallout {
                 eid,
                 pos_3d: glam::Vec3::from_array(mid),
                 current_a: cur_a,
+                is_peak,
                 is_selected,
             });
         }
@@ -1236,7 +1252,11 @@ impl RaptorApp {
                 continue;
             }
 
-            let label = format_current_a(c.current_a);
+            let label = if c.is_peak {
+                format!("pk {}", format_current_a(c.current_a))
+            } else {
+                format_current_a(c.current_a)
+            };
             let font = FontId::monospace(10.5);
             let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
             let pill_size = galley.size() + vec2(10.0, 4.0);

@@ -243,6 +243,15 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                         ui.label(format!("Current: {:.1} mA", i_a * 1000.0));
                     }
                 }
+                if let Some(pk) = m.peak_current_a
+                    && pk > m.current_a.unwrap_or(0.0).abs() * 1.15 + 0.005
+                {
+                    if pk >= 1.0 {
+                        ui.label(format!("Peak Transient: {pk:.3} A"));
+                    } else {
+                        ui.label(format!("Peak Transient: {:.1} mA", pk * 1000.0));
+                    }
+                }
                 if let Some(j) = m.current_density_a_mm2 {
                     ui.label(format!("Current Density: {j:.2} A/mm²"));
                 }
@@ -655,7 +664,18 @@ fn draw_selected_element_graphs(
             if pins.is_empty() {
                 // Fall back to footprint-level thermal/power element waveform if present.
                 if let Some(ew) = app.circuit_ts.elements.get(&selected).cloned() {
-                    draw_element_waveform_plot(ui, &ew, "Component", plot_h, app.circuit_ts.electrical_transient_end_s, app.pin_graph_zoom_transient, muted);
+                    draw_pin_metric_controls(app, ui);
+                    draw_element_waveform_plot(
+                        ui,
+                        &ew,
+                        "Component",
+                        app.pin_graph_metric,
+                        plot_h,
+                        app.circuit_ts.electrical_transient_end_s,
+                        app.pin_graph_zoom_transient,
+                        accent,
+                        muted,
+                    );
                 } else {
                     ui.label(
                         RichText::new("No electrical RLC model or pin waveforms recorded for this component.")
@@ -769,13 +789,16 @@ fn draw_selected_element_graphs(
         }
         _ => {
             if let Some(ew) = app.circuit_ts.elements.get(&selected).cloned() {
+                draw_pin_metric_controls(app, ui);
                 draw_element_waveform_plot(
                     ui,
                     &ew,
                     selected.category_label(),
+                    app.pin_graph_metric,
                     plot_h,
                     app.circuit_ts.electrical_transient_end_s,
                     app.pin_graph_zoom_transient,
+                    accent,
                     muted,
                 );
             } else {
@@ -869,16 +892,20 @@ fn draw_single_pin_plot(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_element_waveform_plot(
     ui: &mut Ui,
     ew: &ElementWaveform,
     label: &str,
+    metric: PinGraphMetric,
     plot_h: f32,
     t_elec: f64,
     zoom_transient: bool,
+    accent: Color32,
     muted: Color32,
 ) {
-    let t_cap = (zoom_transient && t_elec > 0.0 && !ew.power_w.is_empty()).then_some(t_elec);
+    let has_elec = !ew.current_a.is_empty() || !ew.voltage_v.is_empty() || !ew.power_w.is_empty();
+    let t_cap = (zoom_transient && t_elec > 0.0 && has_elec).then_some(t_elec);
     let max_t = t_cap.unwrap_or_else(|| {
         ew.temp_c
             .last()
@@ -890,38 +917,77 @@ fn draw_element_waveform_plot(
     });
     let (t_scale, t_unit) = time_axis_scale(max_t);
     ui.separator();
-    ui.label(RichText::new(format!("{label} Waveforms")).small().strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{label} Waveforms")).small().strong());
+        if let Some(&(_, i_last)) = ew.current_a.last() {
+            ui.label(RichText::new(format!("{i_last:.3} A")).small().monospace().color(muted));
+        }
+        if let Some(&(_, v_last)) = ew.voltage_v.last() {
+            ui.label(RichText::new(format!("{v_last:.2} V")).small().monospace().color(muted));
+        }
+    });
     if ew.voltage_v.is_empty() && ew.current_a.is_empty() && ew.power_w.is_empty() && ew.temp_c.is_empty() {
         ui.label(RichText::new("No samples available.").small().color(muted));
         return;
     }
+    let y_label = match metric {
+        PinGraphMetric::CurrentA => "I [A]",
+        PinGraphMetric::VoltageV => "V [V]",
+        PinGraphMetric::PowerW => "P [W]",
+        PinGraphMetric::VoltageAndCurrent => "V / A",
+    };
     Plot::new(format!("elem_wf_{label}"))
         .height(plot_h)
         .legend(Legend::default().position(Corner::RightTop))
         .x_axis_label(format!("Time [{t_unit}]"))
+        .y_axis_label(y_label)
         .show(ui, |plot_ui| {
-            if !ew.current_a.is_empty() {
-                plot_ui.line(
-                    Line::new("Current [A]", filter_and_scale(&ew.current_a, t_cap, t_scale))
-                        .color(Color32::from_rgb(0x38, 0xBD, 0xF8))
-                        .width(2.0),
-                );
+            match metric {
+                PinGraphMetric::CurrentA => {
+                    if !ew.current_a.is_empty() {
+                        plot_ui.line(
+                            Line::new("Current [A]", filter_and_scale(&ew.current_a, t_cap, t_scale))
+                                .color(Color32::from_rgb(0x38, 0xBD, 0xF8))
+                                .width(2.0),
+                        );
+                    }
+                }
+                PinGraphMetric::VoltageV => {
+                    if !ew.voltage_v.is_empty() {
+                        plot_ui.line(
+                            Line::new("Voltage [V]", filter_and_scale(&ew.voltage_v, t_cap, t_scale))
+                                .color(accent)
+                                .width(2.0),
+                        );
+                    }
+                }
+                PinGraphMetric::PowerW => {
+                    if !ew.power_w.is_empty() {
+                        plot_ui.line(
+                            Line::new("Power [W]", filter_and_scale(&ew.power_w, t_cap, t_scale))
+                                .color(Color32::from_rgb(0xFB, 0x92, 0x3C))
+                                .width(2.0),
+                        );
+                    }
+                }
+                PinGraphMetric::VoltageAndCurrent => {
+                    if !ew.voltage_v.is_empty() {
+                        plot_ui.line(
+                            Line::new("Voltage [V]", filter_and_scale(&ew.voltage_v, t_cap, t_scale))
+                                .color(accent)
+                                .width(2.0),
+                        );
+                    }
+                    if !ew.current_a.is_empty() {
+                        plot_ui.line(
+                            Line::new("Current [A]", filter_and_scale(&ew.current_a, t_cap, t_scale))
+                                .color(Color32::from_rgb(0x38, 0xBD, 0xF8))
+                                .width(2.0),
+                        );
+                    }
+                }
             }
-            if !ew.voltage_v.is_empty() {
-                plot_ui.line(
-                    Line::new("Voltage [V]", filter_and_scale(&ew.voltage_v, t_cap, t_scale))
-                        .color(Color32::from_rgb(0xBB, 0x86, 0xFC))
-                        .width(2.0),
-                );
-            }
-            if !ew.power_w.is_empty() {
-                plot_ui.line(
-                    Line::new("Power [W]", filter_and_scale(&ew.power_w, t_cap, t_scale))
-                        .color(Color32::from_rgb(0xFB, 0x92, 0x3C))
-                        .width(2.0),
-                );
-            }
-            if !ew.temp_c.is_empty() {
+            if t_cap.is_none() && !ew.temp_c.is_empty() {
                 plot_ui.line(
                     Line::new("Temp [°C]", filter_and_scale(&ew.temp_c, None, t_scale))
                         .color(Color32::from_rgb(0xFB, 0x71, 0x85))

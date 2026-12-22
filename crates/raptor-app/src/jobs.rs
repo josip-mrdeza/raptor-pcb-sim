@@ -315,6 +315,27 @@ impl JobManager {
                                 if let Some(&(_, i)) = ew.current_a.last() {
                                     entry.current_a = Some(i as f32);
                                 }
+                                let pk = ew
+                                    .current_a
+                                    .iter()
+                                    .map(|&(_, i)| i.abs() as f32)
+                                    .fold(0.0f32, f32::max);
+                                if pk > 0.0 {
+                                    entry.peak_current_a = Some(pk);
+                                }
+                            }
+                        }
+                        for (&eid, &pk) in &mna.branch_peak_current_a {
+                            let entry = metrics.entry(eid).or_insert_with(ElementMetrics::default);
+                            entry.peak_current_a = Some(pk);
+                            if let Some(&si) = mna.branch_settled_current_a.get(&eid) {
+                                entry.current_a = Some(si);
+                            }
+                            if let Some(&sv) = mna.branch_settled_voltage_v.get(&eid) {
+                                entry.voltage_v = Some(sv);
+                            }
+                            if let Some(&pw) = mna.branch_rms_power_w.get(&eid) {
+                                entry.power_loss_mw = Some(pw * 1000.0);
                             }
                         }
                         let mut probe_samples = Vec::new();
