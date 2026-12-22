@@ -112,11 +112,23 @@ fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32)
 
     let qty = app.active_field;
     let plot_h = (ui.available_height() * 0.56).clamp(200.0, 420.0);
+    let t_cap = (app.pin_graph_zoom_transient
+        && app.circuit_ts.electrical_transient_end_s > 0.0
+        && matches!(qty, FieldQuantity::CurrentA | FieldQuantity::VoltageV))
+    .then_some(app.circuit_ts.electrical_transient_end_s);
+    let max_t = t_cap.unwrap_or_else(|| {
+        app.probes
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| app.time_series.get(p.id, qty).last().map(|&(t, _)| t))
+            .fold(0.0f64, f64::max)
+    });
+    let (t_scale, t_unit) = time_axis_scale(max_t);
 
     Plot::new("raptor_probe_time_plot")
         .height(plot_h)
         .legend(Legend::default().position(Corner::LeftTop))
-        .x_axis_label("Time [s]")
+        .x_axis_label(format!("Time [{t_unit}]"))
         .y_axis_label(format!("{} [{}]", qty.label(), qty.unit()))
         .show(ui, |plot_ui| {
             for probe in &app.probes {
@@ -127,8 +139,7 @@ fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32)
                 if raw.is_empty() {
                     continue;
                 }
-                let reduced = downsample_lttb(raw, 1000);
-                let pts: PlotPoints<'_> = reduced.into_iter().map(|(x, y)| [x, y]).collect();
+                let pts = filter_and_scale(raw, t_cap, t_scale);
                 let color = hex_to_color32(probe.color);
                 plot_ui.line(
                     Line::new(
@@ -292,6 +303,64 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                         ui.label("TDP Power [W]");
                         ui.add(egui::DragValue::new(&mut fp.power_dissipation_w).speed(0.05).range(0.0..=100.0));
                         ui.end_row();
+                        // Inline electrical parasitic / MOSFET state overrides for MNA transient runs
+                        let ref_pfx: String = fp
+                            .reference
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphabetic())
+                            .collect::<String>()
+                            .to_ascii_uppercase();
+                        let sym_low = fp.symbol_lib_id.as_deref().unwrap_or("").to_ascii_lowercase();
+                        let param_key = if ref_pfx == "C" || sym_low.starts_with("device:c") {
+                            Some(("ESR [Ω]", "ESR"))
+                        } else if ref_pfx == "L"
+                            || ref_pfx == "FB"
+                            || sym_low.starts_with("device:l")
+                            || sym_low.contains("ferrite")
+                        {
+                            Some(("DCR [Ω]", "DCR"))
+                        } else if ref_pfx == "Q" || sym_low.contains("transistor_fet") {
+                            Some(("Rds_on [Ω]", "Rds_on"))
+                        } else {
+                            None
+                        };
+                        if let Some((lbl, key)) = param_key {
+                            ui.label(lbl);
+                            let mut val = fp.properties.get(key).cloned().unwrap_or_default();
+                            if ui.text_edit_singleline(&mut val).changed() {
+                                if val.trim().is_empty() {
+                                    fp.properties.remove(key);
+                                } else {
+                                    fp.properties.insert(key.to_string(), val);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                        if ref_pfx == "Q" || sym_low.contains("transistor_fet") {
+                            ui.label("Gate Mode");
+                            let cur_state = fp
+                                .properties
+                                .get("Sim.State")
+                                .map(|s| s.to_ascii_uppercase())
+                                .unwrap_or_else(|| "AUTO".to_string());
+                            let mut sel = cur_state.clone();
+                            egui::ComboBox::from_id_salt(("mosfet_state", fid))
+                                .selected_text(&sel)
+                                .width(90.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut sel, "AUTO".to_string(), "AUTO");
+                                    ui.selectable_value(&mut sel, "ON".to_string(), "ON");
+                                    ui.selectable_value(&mut sel, "OFF".to_string(), "OFF");
+                                });
+                            if sel != cur_state {
+                                if sel == "AUTO" {
+                                    fp.properties.remove("Sim.State");
+                                } else {
+                                    fp.properties.insert("Sim.State".to_string(), sel);
+                                }
+                            }
+                            ui.end_row();
+                        }
                         ui.label("DNP");
                         ui.checkbox(&mut fp.dnp, "");
                         ui.end_row();

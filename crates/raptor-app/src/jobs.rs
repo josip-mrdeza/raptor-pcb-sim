@@ -31,6 +31,7 @@ pub enum JobEvent {
         grid: Arc<SimGrid>,
     },
     SimFrame(Box<SimFrameSnapshot>),
+    CircuitTimeSeriesReady(Arc<pcb_core::CircuitTimeSeries>),
     SimFinished {
         summary: String,
     },
@@ -496,6 +497,11 @@ impl JobManager {
 
             match result {
                 Ok(res) => {
+                    if let Some(mna) = res.mna.as_ref() {
+                        let _ = tx.send(JobEvent::CircuitTimeSeriesReady(Arc::new(
+                            mna.circuit_ts.clone(),
+                        )));
+                    }
                     let mna_note = res
                         .mna
                         .as_ref()

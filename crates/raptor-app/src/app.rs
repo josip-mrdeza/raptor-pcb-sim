@@ -627,6 +627,7 @@ impl RaptorApp {
                     }
                     if !snap.circuit_ts.is_empty() {
                         self.circuit_ts = Arc::clone(&snap.circuit_ts);
+                        self.project_mna_waveforms_to_probes();
                     }
                     if snap.heatmap_dirty || !snap.element_metrics.is_empty() {
                         self.element_metrics = snap.element_metrics.clone();
@@ -644,6 +645,10 @@ impl RaptorApp {
                         need_heatmap_refresh = true;
                     }
                     self.last_snapshot = Some(*snap);
+                }
+                JobEvent::CircuitTimeSeriesReady(cts) => {
+                    self.circuit_ts = cts;
+                    self.project_mna_waveforms_to_probes();
                 }
                 JobEvent::SimFinished { summary } => {
                     if let (Some(sim_key), Some(snap)) = (
@@ -676,6 +681,61 @@ impl RaptorApp {
         }
         if need_heatmap_refresh {
             self.refresh_heatmap_texture();
+        }
+    }
+
+    /// Projects high-resolution transient MNA RLC pin waveforms onto enabled spatial probes
+    /// so the main **Time Graphs → Probes** tab displays smooth `Current [A]` and `Voltage [V]`
+    /// curves instead of coarse thermal-interval samples.
+    fn project_mna_waveforms_to_probes(&mut self) {
+        let Some(proj) = &self.project else {
+            return;
+        };
+        if self.circuit_ts.pins.is_empty() {
+            return;
+        }
+        for probe in &self.probes {
+            if !probe.enabled {
+                continue;
+            }
+            let max_dist = (probe.radius_mm + 4.0).max(6.0);
+            let mut best_pin: Option<(f32, &pcb_core::PinWaveform)> = None;
+            let mut best_net: Option<(f32, &pcb_core::PinWaveform)> = None;
+
+            for pad in &proj.pads {
+                let d = (pad.pos_mm[0] - probe.position_mm[0])
+                    .hypot(pad.pos_mm[1] - probe.position_mm[1]);
+                if d > max_dist {
+                    continue;
+                }
+                if let Some(pw) = self.circuit_ts.pin(pad.footprint_id, &pad.number) {
+                    if best_pin.is_none_or(|(bd, _)| d < bd) {
+                        best_pin = Some((d, pw));
+                    }
+                } else if pad.net_id != 0
+                    && let Some(pw) = self
+                        .circuit_ts
+                        .pins
+                        .values()
+                        .find(|p| p.net_id == pad.net_id)
+                    && best_net.is_none_or(|(bd, _)| d < bd)
+                {
+                    best_net = Some((d, pw));
+                }
+            }
+
+            if let Some((_, pw)) = best_pin.or(best_net) {
+                if !pw.voltage_v.is_empty() {
+                    self.time_series
+                        .series
+                        .insert((probe.id, FieldQuantity::VoltageV), pw.voltage_v.clone());
+                }
+                if !pw.current_a.is_empty() {
+                    self.time_series
+                        .series
+                        .insert((probe.id, FieldQuantity::CurrentA), pw.current_a.clone());
+                }
+            }
         }
     }
 
