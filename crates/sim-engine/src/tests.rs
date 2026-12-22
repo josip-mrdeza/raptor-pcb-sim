@@ -655,3 +655,126 @@ fn test_probe_gather_plan_matches_evaluate_probes() {
         );
     }
 }
+
+#[test]
+fn test_gpu_vs_cpu_rasterizer_parity() {
+    let ctx = crate::ComputeContext::init(pcb_core::ComputeBackendPref::AutoGpuThenCpu);
+    if !ctx.is_gpu() {
+        eprintln!("Skipping GPU rasterizer parity test (no GPU adapter available)");
+        return;
+    }
+
+    let mut project = pcb_core::PcbProject {
+        name: "gpu_raster_parity".into(),
+        ..Default::default()
+    };
+    project.outline.outer = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 12.0], [0.0, 12.0]];
+    project.stackup = pcb_core::Stackup::default();
+    project.zones.push(pcb_core::CopperZone {
+        id: 10,
+        net_id: 1,
+        net_name: "GND".into(),
+        layer_name: "F.Cu".into(),
+        outline: vec![[1.0, 1.0], [19.0, 1.0], [19.0, 11.0], [1.0, 11.0]],
+        filled_polygons: vec![vec![[1.0, 1.0], [19.0, 1.0], [19.0, 11.0], [1.0, 11.0]]],
+        is_keepout: false,
+        uuid: String::new(),
+    });
+    project.segments.push(pcb_core::TraceSegment {
+        id: 20,
+        net_id: 2,
+        layer_name: "F.Cu".into(),
+        start_mm: [2.0, 3.0],
+        end_mm: [18.0, 9.0],
+        width_mm: 1.2,
+        uuid: String::new(),
+    });
+    project.arcs.push(pcb_core::TraceArc {
+        id: 21,
+        net_id: 2,
+        layer_name: "B.Cu".into(),
+        start_mm: [3.0, 6.0],
+        mid_mm: [10.0, 10.0],
+        end_mm: [17.0, 6.0],
+        width_mm: 0.8,
+        uuid: String::new(),
+    });
+    project.pads.push(pcb_core::Pad {
+        id: 30,
+        footprint_id: 1,
+        number: "1".into(),
+        net_id: 3,
+        pos_mm: [5.0, 6.0],
+        size_mm: [2.4, 1.4],
+        rotation_deg: 30.0,
+        shape: pcb_core::PadShape::Rect,
+        kind: pcb_core::PadKind::Smd,
+        drill_mm: None,
+        layers: vec!["F.Cu".into()],
+    });
+    project.pads.push(pcb_core::Pad {
+        id: 31,
+        footprint_id: 1,
+        number: "2".into(),
+        net_id: 3,
+        pos_mm: [14.0, 5.0],
+        size_mm: [2.2, 1.6],
+        rotation_deg: -20.0,
+        shape: pcb_core::PadShape::Oval,
+        kind: pcb_core::PadKind::ThruHole,
+        drill_mm: Some(0.8),
+        layers: vec!["*.Cu".into()],
+    });
+    project.vias.push(pcb_core::Via {
+        id: 40,
+        net_id: 2,
+        pos_mm: [10.0, 6.0],
+        size_mm: 0.9,
+        drill_mm: 0.4,
+        start_layer: "F.Cu".into(),
+        end_layer: "B.Cu".into(),
+        plating_thickness_mm: 0.025,
+        uuid: String::new(),
+    });
+
+    let mats = MaterialLibrary::default_engineering();
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let cancel = CancellationToken::new();
+
+    let cpu = SimGrid::build(&project, &mats, 0.2, budget, &cancel).expect("cpu grid");
+    let gpu =
+        SimGrid::build_with_context(Some(&ctx), &project, &mats, 0.2, budget, &cancel)
+            .expect("gpu grid");
+
+    assert_eq!(cpu.nx, gpu.nx);
+    assert_eq!(cpu.ny, gpu.ny);
+    assert_eq!(cpu.num_layers, gpu.num_layers);
+
+    let n = cpu.cell_count();
+    let mut mask_diff = 0usize;
+    let mut net_diff = 0usize;
+    let mut owner_diff = 0usize;
+    let mut thick_diff = 0usize;
+    for i in 0..n {
+        if cpu.copper_mask[i] != gpu.copper_mask[i] {
+            mask_diff += 1;
+        }
+        if cpu.net_id[i] != gpu.net_id[i] {
+            net_diff += 1;
+        }
+        if cpu.owner_element[i] != gpu.owner_element[i] {
+            owner_diff += 1;
+        }
+        if (cpu.cu_thickness_m[i] - gpu.cu_thickness_m[i]).abs() > 1e-7 {
+            thick_diff += 1;
+        }
+    }
+
+    let max_allowed = (n as f64 * 0.005).ceil() as usize; // <0.5% boundary tie tolerance
+    assert!(
+        mask_diff <= max_allowed && net_diff <= max_allowed && owner_diff <= max_allowed && thick_diff <= max_allowed,
+        "GPU vs CPU rasterizer divergence too high (n={n}, tol={max_allowed}): mask={mask_diff}, net={net_diff}, owner={owner_diff}, thick={thick_diff}"
+    );
+}
