@@ -99,6 +99,14 @@ fn run_smoke_test() -> Result<(), String> {
             .map_err(|e| format!("SCH parse failed: {e}"))?;
         let merged = kicad_io::merge_schematic_into_pcb(&sch, &mut project);
         println!("[smoke] merged {merged} schematic symbols");
+    } else if let Ok(Some((sch, files))) =
+        kicad_io::discover_and_load_schematics_for_pcb(&pcb_path, &cancel)
+    {
+        let merged = kicad_io::merge_schematic_into_pcb(&sch, &mut project);
+        println!(
+            "[smoke] auto-loaded {} schematic sheet(s), merged {merged} symbols",
+            files.len()
+        );
     }
 
     let mut prefs = AppPreferences::default();
@@ -165,13 +173,27 @@ fn run_smoke_test() -> Result<(), String> {
         sample_interval_s: 2.0,
         ..Default::default()
     };
-    let res = solve_coupled_thermal(&compute, &grid, &cfg, &probes, Some(&tx), &cancel)
-        .map_err(|e| format!("coupled solve failed: {e}"))?;
+    let res = sim_engine::solve_coupled_thermal_with_mna(
+        &compute,
+        &project,
+        &grid,
+        &cfg,
+        &sim_engine::MnaConfig::default(),
+        &probes,
+        Some(&tx),
+        &cancel,
+    )
+    .map_err(|e| format!("coupled MNA+thermal solve failed: {e}"))?;
     drop(tx);
     let frame_count = rx.iter().count();
     let max_drop = res.last_ir.as_ref().map(|r| r.max_drop_mv).unwrap_or(0.0);
+    let mna_pins = res
+        .mna
+        .as_ref()
+        .map(|m| m.circuit_ts.pins.len())
+        .unwrap_or(0);
     println!(
-        "[smoke] coupled solve ok (gpu={}): T={:.1}..{:.1} °C, max_drop={:.1} mV, {} frames streamed",
+        "[smoke] coupled MNA+thermal solve ok (gpu={}): T={:.1}..{:.1} °C, max_drop={:.1} mV, {mna_pins} pin graphs, {} frames streamed",
         res.used_gpu, res.min_temp_c, res.max_temp_c, max_drop, frame_count
     );
 
@@ -210,12 +232,14 @@ fn run_smoke_pcb(
 
     let mut project = kicad_io::parse_kicad_pcb_file(pcb_path, &cancel)
         .map_err(|e| format!("PCB parse failed: {e}"))?;
-    let sibling_sch = pcb_path.with_extension("kicad_sch");
-    if sibling_sch.exists()
-        && let Ok(sch) = kicad_io::parse_kicad_sch_file(&sibling_sch, &cancel)
+    if let Ok(Some((sch, files))) =
+        kicad_io::discover_and_load_schematics_for_pcb(pcb_path, &cancel)
     {
         let merged = kicad_io::merge_schematic_into_pcb(&sch, &mut project);
-        println!("[pcb-diag] merged {merged} schematic symbols from {}", sibling_sch.display());
+        println!(
+            "[pcb-diag] auto-loaded {} schematic sheet(s), merged {merged} symbols",
+            files.len()
+        );
     }
 
     let cu_layers: Vec<String> = project

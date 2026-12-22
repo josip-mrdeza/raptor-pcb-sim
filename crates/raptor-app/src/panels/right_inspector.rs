@@ -1,8 +1,11 @@
-use crate::app::{RaptorApp, RightTab};
+use crate::app::{GraphTabMode, PinGraphMetric, RaptorApp, RightTab};
 use crate::theme::hex_to_color32;
-use egui::{RichText, ScrollArea, Stroke, Ui};
+use egui::{Color32, RichText, ScrollArea, Stroke, Ui};
 use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
-use pcb_core::{ElementId, FieldQuantity, downsample_lttb, export_csv};
+use pcb_core::{
+    ElementId, ElementWaveform, FieldQuantity, PinWaveform, downsample_lttb, export_csv,
+    export_pin_csv,
+};
 
 pub fn draw_right_inspector(app: &mut RaptorApp, ui: &mut Ui) {
     let accent = hex_to_color32(app.prefs.ui_colors.accent_primary);
@@ -29,6 +32,26 @@ pub fn draw_right_inspector(app: &mut RaptorApp, ui: &mut Ui) {
 
 fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
     let muted = hex_to_color32(app.prefs.ui_colors.text_muted);
+
+    // Mode toggle: spatial Probes vs. expanded Selected Element Pin Graphs
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut app.graph_tab_mode, GraphTabMode::Probes, "📍 Probes");
+        ui.selectable_value(
+            &mut app.graph_tab_mode,
+            GraphTabMode::SelectedElement,
+            "🔌 Selected Element",
+        );
+    });
+    ui.separator();
+
+    if app.graph_tab_mode == GraphTabMode::SelectedElement {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                draw_selected_element_graphs(app, ui, accent, muted, 155.0, false);
+            });
+        return;
+    }
 
     ui.horizontal(|ui| {
         ui.label("Field:");
@@ -73,7 +96,19 @@ fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32)
         if ui.small_button("Clear").clicked() {
             app.time_series.clear();
         }
+        if app.circuit_ts.electrical_transient_end_s > 0.0 {
+            ui.toggle_value(&mut app.pin_graph_zoom_transient, "RLC Zoom")
+                .on_hover_text("Toggle between the RLC electrical transient window and full simulation duration");
+        }
     });
+
+    if !app.circuit_ts.circuit_summary.is_empty() {
+        ui.label(
+            RichText::new(format!("MNA: {}", app.circuit_ts.circuit_summary))
+                .small()
+                .color(muted),
+        );
+    }
 
     let qty = app.active_field;
     let plot_h = (ui.available_height() * 0.56).clamp(200.0, 420.0);
@@ -201,14 +236,27 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                     ui.label(format!("Current Density: {j:.2} A/mm²"));
                 }
                 if let Some(p) = m.power_loss_mw {
-                    ui.label(format!("Joule Power Loss: {p:.3} mW"));
+                    ui.label(format!("Power Loss: {p:.3} mW"));
                 }
             });
         }
 
+        // Interactive deduplicated pin/element waveform graphs right inside Inspector
+        draw_selected_element_graphs(app, ui, accent, muted, 115.0, true);
+
         // Editable element properties
         match selected {
             ElementId::Footprint(fid) => {
+                // Show extracted MNA electrical model badge before borrowing mutably
+                let model_badge = app.project.as_ref().and_then(|proj| {
+                    proj.footprints
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .and_then(|fp| sim_engine::describe_footprint_electrical_model(proj, fp))
+                });
+                if let Some(badge) = model_badge {
+                    ui.label(RichText::new(format!("Model: {badge}")).small().color(accent));
+                }
                 if let Some(fp) = app
                     .project
                     .as_mut()
@@ -219,8 +267,13 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                         ui.label(RichText::new(&fp.reference).strong());
                         ui.end_row();
                         ui.label("Value");
-                        ui.label(&fp.value);
+                        ui.text_edit_singleline(&mut fp.value);
                         ui.end_row();
+                        if let Some(sym) = &fp.symbol_lib_id {
+                            ui.label("Symbol");
+                            ui.label(sym);
+                            ui.end_row();
+                        }
                         ui.label("Footprint");
                         ui.label(&fp.library_id);
                         ui.end_row();
@@ -470,4 +523,341 @@ fn draw_boundary_summary(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32
     if let Some(i) = del_ld {
         proj.boundary_conditions.current_loads.remove(i);
     }
+}
+
+/// Computes human-readable time axis unit & scale factor for RLC µs/ms or thermal s curves.
+fn time_axis_scale(max_t_s: f64) -> (f64, &'static str) {
+    if max_t_s > 0.0 && max_t_s < 0.01 {
+        (1e6, "µs")
+    } else if max_t_s > 0.0 && max_t_s < 2.0 {
+        (1e3, "ms")
+    } else {
+        (1.0, "s")
+    }
+}
+
+fn filter_and_scale(pts: &[(f64, f64)], t_max: Option<f64>, t_scale: f64) -> PlotPoints<'static> {
+    let sliced: Vec<(f64, f64)> = pts
+        .iter()
+        .copied()
+        .filter(|&(t, y)| y.is_finite() && t_max.is_none_or(|m| t <= m * 1.001))
+        .collect();
+    let reduced = downsample_lttb(&sliced, 600);
+    reduced
+        .into_iter()
+        .map(|(t, y)| [t * t_scale, y])
+        .collect()
+}
+
+fn draw_selected_element_graphs(
+    app: &mut RaptorApp,
+    ui: &mut Ui,
+    accent: Color32,
+    muted: Color32,
+    plot_h: f32,
+    show_expand_btn: bool,
+) {
+    let Some(selected) = app.selected else {
+        ui.label(
+            RichText::new("Click any component, pad, trace, via, or zone in the 3D viewport to view its waveforms.")
+                .small()
+                .color(muted),
+        );
+        return;
+    };
+
+    if app.circuit_ts.is_empty() {
+        ui.label(
+            RichText::new("Run a simulation (Coupled MNA RLC or Transient RLC Circuit) to view pin & element graphs.")
+                .small()
+                .color(muted),
+        );
+        return;
+    }
+
+    match selected {
+        ElementId::Footprint(fid) => {
+            let pins: Vec<PinWaveform> = app
+                .circuit_ts
+                .pins_for_footprint(fid)
+                .into_iter()
+                .cloned()
+                .collect();
+            if pins.is_empty() {
+                // Fall back to footprint-level thermal/power element waveform if present.
+                if let Some(ew) = app.circuit_ts.elements.get(&selected).cloned() {
+                    draw_element_waveform_plot(ui, &ew, "Component", plot_h, app.circuit_ts.electrical_transient_end_s, app.pin_graph_zoom_transient, muted);
+                } else {
+                    ui.label(
+                        RichText::new("No electrical RLC model or pin waveforms recorded for this component.")
+                            .small()
+                            .color(muted),
+                    );
+                }
+                return;
+            }
+
+            let fp_ref = pins[0].reference.clone();
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{fp_ref} — Pin Graphs ({} unique)", pins.len()))
+                        .strong()
+                        .color(accent),
+                );
+                if show_expand_btn && ui.small_button("Expand").clicked() {
+                    app.graph_tab_mode = GraphTabMode::SelectedElement;
+                    app.right_tab = RightTab::TimeGraphs;
+                }
+                if ui.small_button("Export CSV").clicked() {
+                    let refs: Vec<&PinWaveform> = pins.iter().collect();
+                    let csv = export_pin_csv(&refs);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(format!("{fp_ref}_pins.csv"))
+                        .add_filter("CSV", &["csv"])
+                        .save_file()
+                    {
+                        match std::fs::write(&path, csv) {
+                            Ok(()) => app.status_msg = format!("Exported pin CSV to {}", path.display()),
+                            Err(e) => app.status_msg = format!("Pin CSV export failed: {e}"),
+                        }
+                    }
+                }
+            });
+
+            draw_pin_metric_controls(app, ui);
+
+            let t_cap = (app.pin_graph_zoom_transient && app.circuit_ts.electrical_transient_end_s > 0.0)
+                .then_some(app.circuit_ts.electrical_transient_end_s);
+            let max_t = t_cap.unwrap_or_else(|| {
+                pins.iter()
+                    .flat_map(|p| p.voltage_v.last().map(|&(t, _)| t))
+                    .fold(0.0f64, f64::max)
+            });
+            let (t_scale, t_unit) = time_axis_scale(max_t);
+            let link_id = egui::Id::unique(("pin_graphs_link", fid));
+
+            for pw in &pins {
+                draw_single_pin_plot(
+                    ui,
+                    pw,
+                    app.pin_graph_metric,
+                    t_cap,
+                    t_scale,
+                    t_unit,
+                    plot_h,
+                    link_id,
+                    accent,
+                    muted,
+                );
+            }
+        }
+        ElementId::Pad(pid) => {
+            let pad_info = app.project.as_ref().and_then(|proj| {
+                let p = proj.pads.iter().find(|pd| pd.id == pid)?;
+                let fp_ref = proj
+                    .footprints
+                    .iter()
+                    .find(|f| f.id == p.footprint_id)
+                    .map(|f| f.reference.clone())
+                    .unwrap_or_default();
+                Some((p.footprint_id, p.number.clone(), fp_ref))
+            });
+            if let Some((fid, pin_num, fp_ref)) = pad_info {
+                let mut inspect_fp = false;
+                ui.horizontal(|ui| {
+                    if ui.small_button(format!("Inspect {fp_ref} (All Pins)")).clicked() {
+                        inspect_fp = true;
+                    }
+                });
+                if inspect_fp {
+                    app.selected = Some(ElementId::Footprint(fid));
+                    return;
+                }
+                if let Some(pw) = app.circuit_ts.pin(fid, &pin_num).cloned() {
+                    draw_pin_metric_controls(app, ui);
+                    let t_cap = (app.pin_graph_zoom_transient && app.circuit_ts.electrical_transient_end_s > 0.0)
+                        .then_some(app.circuit_ts.electrical_transient_end_s);
+                    let max_t = t_cap.unwrap_or_else(|| pw.voltage_v.last().map(|&(t, _)| t).unwrap_or(0.0));
+                    let (t_scale, t_unit) = time_axis_scale(max_t);
+                    let link_id = egui::Id::unique(("pin_graph_single", fid));
+                    draw_single_pin_plot(
+                        ui,
+                        &pw,
+                        app.pin_graph_metric,
+                        t_cap,
+                        t_scale,
+                        t_unit,
+                        plot_h,
+                        link_id,
+                        accent,
+                        muted,
+                    );
+                } else {
+                    ui.label(RichText::new("No MNA waveform recorded for this pad's pin.").small().color(muted));
+                }
+            }
+        }
+        _ => {
+            if let Some(ew) = app.circuit_ts.elements.get(&selected).cloned() {
+                draw_element_waveform_plot(
+                    ui,
+                    &ew,
+                    selected.category_label(),
+                    plot_h,
+                    app.circuit_ts.electrical_transient_end_s,
+                    app.pin_graph_zoom_transient,
+                    muted,
+                );
+            } else {
+                ui.label(
+                    RichText::new("No waveform recorded for the selected element.")
+                        .small()
+                        .color(muted),
+                );
+            }
+        }
+    }
+}
+
+fn draw_pin_metric_controls(app: &mut RaptorApp, ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.selectable_value(&mut app.pin_graph_metric, PinGraphMetric::CurrentA, "I [A]");
+        ui.selectable_value(&mut app.pin_graph_metric, PinGraphMetric::VoltageV, "V [V]");
+        ui.selectable_value(&mut app.pin_graph_metric, PinGraphMetric::PowerW, "P [W]");
+        ui.selectable_value(&mut app.pin_graph_metric, PinGraphMetric::VoltageAndCurrent, "V & I");
+        if app.circuit_ts.electrical_transient_end_s > 0.0 {
+            ui.toggle_value(&mut app.pin_graph_zoom_transient, "RLC Zoom")
+                .on_hover_text("Zoom to electrical RLC startup transient vs. full simulation duration");
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_pin_plot(
+    ui: &mut Ui,
+    pw: &PinWaveform,
+    metric: PinGraphMetric,
+    t_cap: Option<f64>,
+    t_scale: f64,
+    t_unit: &str,
+    plot_h: f32,
+    link_id: egui::Id,
+    accent: Color32,
+    muted: Color32,
+) {
+    let dup_badge = if pw.pad_count > 1 {
+        format!(" · {} pads merged", pw.pad_count)
+    } else {
+        String::new()
+    };
+    let header = format!("Pin {} ({}){dup_badge}", pw.pin_number, pw.net_name);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(header).small().strong());
+        if let Some(&(_, i_last)) = pw.current_a.last() {
+            ui.label(RichText::new(format!("{i_last:.3} A")).small().monospace().color(muted));
+        }
+        if let Some(&(_, v_last)) = pw.voltage_v.last() {
+            ui.label(RichText::new(format!("{v_last:.2} V")).small().monospace().color(muted));
+        }
+    });
+
+    let y_label = match metric {
+        PinGraphMetric::CurrentA => "I [A]",
+        PinGraphMetric::VoltageV => "V [V]",
+        PinGraphMetric::PowerW => "P [W]",
+        PinGraphMetric::VoltageAndCurrent => "V / A",
+    };
+
+    let plot_id = format!("pin_plot_{}_{}", pw.footprint_id, pw.pin_number);
+    Plot::new(plot_id)
+        .height(plot_h)
+        .link_axis(link_id, [true, false])
+        .link_cursor(link_id, [true, false])
+        .legend(Legend::default().position(Corner::RightTop))
+        .x_axis_label(format!("Time [{t_unit}]"))
+        .y_axis_label(y_label)
+        .show(ui, |plot_ui| match metric {
+            PinGraphMetric::CurrentA => {
+                let pts = filter_and_scale(&pw.current_a, t_cap, t_scale);
+                plot_ui.line(Line::new("Current [A]", pts).color(Color32::from_rgb(0x38, 0xBD, 0xF8)).width(2.0));
+            }
+            PinGraphMetric::VoltageV => {
+                let pts = filter_and_scale(&pw.voltage_v, t_cap, t_scale);
+                plot_ui.line(Line::new("Voltage [V]", pts).color(accent).width(2.0));
+            }
+            PinGraphMetric::PowerW => {
+                let pts = filter_and_scale(&pw.power_w, t_cap, t_scale);
+                plot_ui.line(Line::new("Power [W]", pts).color(Color32::from_rgb(0xFB, 0x92, 0x3C)).width(2.0));
+            }
+            PinGraphMetric::VoltageAndCurrent => {
+                let v_pts = filter_and_scale(&pw.voltage_v, t_cap, t_scale);
+                let i_pts = filter_and_scale(&pw.current_a, t_cap, t_scale);
+                plot_ui.line(Line::new("Voltage [V]", v_pts).color(accent).width(2.0));
+                plot_ui.line(Line::new("Current [A]", i_pts).color(Color32::from_rgb(0x38, 0xBD, 0xF8)).width(2.0));
+            }
+        });
+}
+
+fn draw_element_waveform_plot(
+    ui: &mut Ui,
+    ew: &ElementWaveform,
+    label: &str,
+    plot_h: f32,
+    t_elec: f64,
+    zoom_transient: bool,
+    muted: Color32,
+) {
+    let t_cap = (zoom_transient && t_elec > 0.0 && !ew.power_w.is_empty()).then_some(t_elec);
+    let max_t = t_cap.unwrap_or_else(|| {
+        ew.temp_c
+            .last()
+            .or_else(|| ew.power_w.last())
+            .or_else(|| ew.current_a.last())
+            .or_else(|| ew.voltage_v.last())
+            .map(|&(t, _)| t)
+            .unwrap_or(0.0)
+    });
+    let (t_scale, t_unit) = time_axis_scale(max_t);
+    ui.separator();
+    ui.label(RichText::new(format!("{label} Waveforms")).small().strong());
+    if ew.voltage_v.is_empty() && ew.current_a.is_empty() && ew.power_w.is_empty() && ew.temp_c.is_empty() {
+        ui.label(RichText::new("No samples available.").small().color(muted));
+        return;
+    }
+    Plot::new(format!("elem_wf_{label}"))
+        .height(plot_h)
+        .legend(Legend::default().position(Corner::RightTop))
+        .x_axis_label(format!("Time [{t_unit}]"))
+        .show(ui, |plot_ui| {
+            if !ew.current_a.is_empty() {
+                plot_ui.line(
+                    Line::new("Current [A]", filter_and_scale(&ew.current_a, t_cap, t_scale))
+                        .color(Color32::from_rgb(0x38, 0xBD, 0xF8))
+                        .width(2.0),
+                );
+            }
+            if !ew.voltage_v.is_empty() {
+                plot_ui.line(
+                    Line::new("Voltage [V]", filter_and_scale(&ew.voltage_v, t_cap, t_scale))
+                        .color(Color32::from_rgb(0xBB, 0x86, 0xFC))
+                        .width(2.0),
+                );
+            }
+            if !ew.power_w.is_empty() {
+                plot_ui.line(
+                    Line::new("Power [W]", filter_and_scale(&ew.power_w, t_cap, t_scale))
+                        .color(Color32::from_rgb(0xFB, 0x92, 0x3C))
+                        .width(2.0),
+                );
+            }
+            if !ew.temp_c.is_empty() {
+                plot_ui.line(
+                    Line::new("Temp [°C]", filter_and_scale(&ew.temp_c, None, t_scale))
+                        .color(Color32::from_rgb(0xFB, 0x71, 0x85))
+                        .width(2.0),
+                );
+            }
+        });
 }

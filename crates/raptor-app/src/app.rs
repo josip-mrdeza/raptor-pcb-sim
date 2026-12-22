@@ -7,8 +7,8 @@ use crate::theme::{apply_theme, hex_to_color32};
 use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, SourceMarker, ViewportGpuState};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
-    AppPreferences, ColormapKind, ElementId, ElementMetrics, FieldQuantity, PcbProject,
-    PowerLabelCategory, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer,
+    AppPreferences, CircuitTimeSeries, ColormapKind, ElementId, ElementMetrics, FieldQuantity,
+    PcbProject, PowerLabelCategory, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer,
     classify_power_label, load_preferences, resolve_presets_path, sample_colormap,
     save_preferences_atomic,
 };
@@ -24,9 +24,10 @@ type HeatmapCacheVal = (Arc<HeatmapOverlay>, (f32, f32));
 
 #[derive(Clone)]
 pub struct CachedSimOutcome {
-    pub grid: Arc<SimGrid>,
+    pub grid: Option<Arc<SimGrid>>,
     pub snapshot: SimFrameSnapshot,
     pub time_series: TimeSeriesBuffer,
+    pub circuit_ts: Arc<CircuitTimeSeries>,
     pub summary: String,
 }
 
@@ -34,6 +35,20 @@ pub struct CachedSimOutcome {
 pub enum RightTab {
     TimeGraphs,
     Inspector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphTabMode {
+    Probes,
+    SelectedElement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinGraphMetric {
+    CurrentA,
+    VoltageV,
+    PowerW,
+    VoltageAndCurrent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +101,14 @@ pub struct RaptorApp {
     pub probes: Vec<Probe>,
     pub next_probe_id: u32,
     pub time_series: TimeSeriesBuffer,
+    pub circuit_ts: Arc<CircuitTimeSeries>,
     pub element_metrics: HashMap<ElementId, ElementMetrics>,
     pub hotpaths: Vec<HotpathReport>,
 
     pub right_tab: RightTab,
+    pub graph_tab_mode: GraphTabMode,
+    pub pin_graph_metric: PinGraphMetric,
+    pub pin_graph_zoom_transient: bool,
     pub hierarchy_filter: String,
     pub status_msg: String,
     pub fps_smooth: f32,
@@ -160,9 +179,13 @@ impl RaptorApp {
             probes: Vec::new(),
             next_probe_id: 1,
             time_series: TimeSeriesBuffer::new(),
+            circuit_ts: Arc::new(CircuitTimeSeries::default()),
             element_metrics: HashMap::new(),
             hotpaths: Vec::new(),
             right_tab: RightTab::TimeGraphs,
+            graph_tab_mode: GraphTabMode::Probes,
+            pin_graph_metric: PinGraphMetric::CurrentA,
+            pin_graph_zoom_transient: true,
             hierarchy_filter: String::new(),
             status_msg,
             fps_smooth: 60.0,
@@ -196,15 +219,10 @@ impl RaptorApp {
     }
 
     pub fn open_pcb_path(&mut self, pcb_path: PathBuf, ctx: &egui::Context) {
-        let companion = pcb_path.with_extension("kicad_sch");
-        let sch = if companion.is_file() {
-            Some(companion)
-        } else {
-            None
-        };
         self.prefs.record_recent_pcb(&pcb_path);
         let _ = save_preferences_atomic(&self.presets_path, &self.prefs);
-        self.load_pcb_paths(pcb_path, sch, ctx);
+        // Pass `None` so `spawn_load_project` auto-discovers matching & hierarchical `.kicad_sch` files.
+        self.load_pcb_paths(pcb_path, None, ctx);
     }
 
     pub fn dialog_open_pcb(&mut self, ctx: &egui::Context) {
@@ -288,8 +306,9 @@ impl RaptorApp {
 
         // Exact-input simulation cache hit: restore immediately without re-running the solver.
         if let Some(cached) = self.sim_result_cache.get(&sim_key).cloned() {
-            self.sim_grid = Some(Arc::clone(&cached.grid));
+            self.sim_grid = cached.grid.clone();
             self.time_series = cached.time_series;
+            self.circuit_ts = Arc::clone(&cached.circuit_ts);
             self.element_metrics = cached.snapshot.element_metrics.clone();
             self.hotpaths = cached.snapshot.hotpaths.clone();
             self.last_snapshot = Some(cached.snapshot);
@@ -414,6 +433,11 @@ impl RaptorApp {
 
         let plane = grid.nx * grid.ny;
         let offset = layer * plane;
+        if plane == 0 || snap.temperature_c.len() < offset + plane {
+            self.heatmap = None;
+            self.heatmap_range = None;
+            return;
+        }
 
         let values: &[f32] = match self.active_field {
             FieldQuantity::TemperatureC => &snap.temperature_c,
@@ -579,6 +603,7 @@ impl RaptorApp {
                     self.highlighted_net_ids.clear();
                     self.element_metrics.clear();
                     self.time_series.clear();
+                    self.circuit_ts = Arc::new(CircuitTimeSeries::default());
                     self.seed_default_probes();
                     self.apply_camera_preset(CameraPreset::Iso);
                 }
@@ -600,6 +625,9 @@ impl RaptorApp {
                     for (pid, qty, val) in &snap.probe_samples {
                         self.time_series.push(*pid, *qty, snap.sim_time_s, *val);
                     }
+                    if !snap.circuit_ts.is_empty() {
+                        self.circuit_ts = Arc::clone(&snap.circuit_ts);
+                    }
                     if snap.heatmap_dirty || !snap.element_metrics.is_empty() {
                         self.element_metrics = snap.element_metrics.clone();
                     }
@@ -618,9 +646,8 @@ impl RaptorApp {
                     self.last_snapshot = Some(*snap);
                 }
                 JobEvent::SimFinished { summary } => {
-                    if let (Some(sim_key), Some(grid), Some(snap)) = (
+                    if let (Some(sim_key), Some(snap)) = (
                         self.active_sim_cache_key.take(),
-                        self.sim_grid.as_ref(),
                         self.last_snapshot.as_ref(),
                     ) {
                         if self.sim_result_cache.len() >= 8 {
@@ -629,9 +656,10 @@ impl RaptorApp {
                         self.sim_result_cache.insert(
                             sim_key,
                             CachedSimOutcome {
-                                grid: Arc::clone(grid),
+                                grid: self.sim_grid.clone(),
                                 snapshot: snap.clone(),
                                 time_series: self.time_series.clone(),
+                                circuit_ts: Arc::clone(&self.circuit_ts),
                                 summary: summary.clone(),
                             },
                         );
@@ -759,6 +787,7 @@ impl RaptorApp {
                 pad_id,
                 voltage_v,
                 series_resistance_ohm: 0.0,
+                waveform: pcb_core::LoadWaveform::Constant,
                 enabled: true,
             });
         self.status_msg = format!("Attached voltage source ({voltage_v:.2} V).");
@@ -1466,6 +1495,10 @@ fn compute_sim_input_fingerprint(
         .hash(&mut h);
     prefs.sim_defaults.coupling_interval_s.to_bits().hash(&mut h);
     prefs.sim_defaults.sample_interval_s.to_bits().hash(&mut h);
+    prefs.sim_defaults.mna_start_from_dc_op.hash(&mut h);
+    prefs.sim_defaults.mna_source_rise_us.to_bits().hash(&mut h);
+    prefs.sim_defaults.mna_transient_window_ms.to_bits().hash(&mut h);
+    prefs.sim_defaults.mna_max_steps.hash(&mut h);
 
     for vs in &project.boundary_conditions.voltage_sources {
         vs.enabled.hash(&mut h);
@@ -1473,6 +1506,7 @@ fn compute_sim_input_fingerprint(
         vs.pad_id.hash(&mut h);
         vs.voltage_v.to_bits().hash(&mut h);
         vs.series_resistance_ohm.to_bits().hash(&mut h);
+        vs.waveform.label().hash(&mut h);
     }
     for ld in &project.boundary_conditions.current_loads {
         ld.enabled.hash(&mut h);
@@ -1484,10 +1518,14 @@ fn compute_sim_input_fingerprint(
         ld.waveform.label().hash(&mut h);
     }
     for fp in &project.footprints {
-        if fp.power_dissipation_w > 1e-6 || fp.dnp {
-            fp.id.hash(&mut h);
-            fp.dnp.hash(&mut h);
-            fp.power_dissipation_w.to_bits().hash(&mut h);
+        fp.id.hash(&mut h);
+        fp.dnp.hash(&mut h);
+        fp.power_dissipation_w.to_bits().hash(&mut h);
+        fp.value.hash(&mut h);
+        fp.symbol_lib_id.hash(&mut h);
+        for (pk, pv) in &fp.properties {
+            pk.hash(&mut h);
+            pv.hash(&mut h);
         }
     }
     for p in probes {
