@@ -53,6 +53,10 @@ pub fn assemble_scene(
         let Some(fp) = project.footprints.iter().find(|f| f.id == fp_id) else {
             continue;
         };
+        // Skip solid body instances for mounting holes (already cut through the substrate).
+        if res.mesh.is_empty() {
+            continue;
+        }
         let mesh_idx = if let Some(&idx) = mesh_cache.get(&res.cache_key) {
             idx
         } else {
@@ -63,7 +67,8 @@ pub fn assemble_scene(
         };
 
         let is_bottom = fp.layer_name == "B.Cu";
-        let z_mount = if is_bottom { -0.02 } else { total_t + 0.02 };
+        // Mount flush on top of outer solder pads (pads top at total_t + 0.048 / bottom at -0.048).
+        let z_mount = if is_bottom { -0.049 } else { total_t + 0.049 };
         let flip = if is_bottom {
             Quat::from_rotation_x(std::f32::consts::PI)
         } else {
@@ -128,6 +133,26 @@ fn resolve_footprint_mesh(
     project: &PcbProject,
     options: &AssemblyOptions,
 ) -> FootprintMeshResolved {
+    // Mounting holes are cut directly through the FR-4 substrate; no solid cylinder body.
+    let lib_up = fp.library_id.to_ascii_uppercase();
+    if lib_up.contains("MOUNTINGHOLE")
+        || (!fp.pad_ids.is_empty()
+            && fp.pad_ids.iter().all(|pid| {
+                project
+                    .pads
+                    .iter()
+                    .find(|p| p.id == *pid)
+                    .is_some_and(|p| p.kind == pcb_core::PadKind::NpThruHole)
+            }))
+    {
+        return FootprintMeshResolved {
+            cache_key: "hole:empty".to_string(),
+            mesh: MeshData::default(),
+            source: ModelSource::ProceduralIpc,
+            extra_local_xform: Mat4::IDENTITY,
+        };
+    }
+
     // Tier 1: Try embedded_files (`kicad-embed://`) or local library files.
     for mref in &fp.model_refs {
         let extra = Mat4::from_translation(Vec3::from_array(mref.offset_mm))

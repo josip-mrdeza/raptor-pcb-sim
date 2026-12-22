@@ -4,7 +4,7 @@ use crate::panels::{
     left_hierarchy, preferences_modal, right_inspector, status_bar, top_bar,
 };
 use crate::theme::{apply_theme, hex_to_color32};
-use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, ViewportGpuState};
+use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, SourceMarker, ViewportGpuState};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
     AppPreferences, ElementId, ElementMetrics, FieldQuantity, PcbProject, Probe, ProbeAggregation,
@@ -54,6 +54,8 @@ pub struct RaptorApp {
 
     pub camera: OrbitCamera,
     pub hidden_layers: HashSet<String>,
+    pub hidden_zones: HashSet<u32>,
+    pub show_source_markers: bool,
     pub selected: Option<ElementId>,
     pub hovered_world_mm: Option<[f32; 3]>,
     pub probe_place_mode: bool,
@@ -115,6 +117,8 @@ impl RaptorApp {
             active_field: FieldQuantity::TemperatureC,
             camera: OrbitCamera::default(),
             hidden_layers: HashSet::new(),
+            hidden_zones: HashSet::new(),
+            show_source_markers: true,
             selected: None,
             hovered_world_mm: None,
             probe_place_mode: false,
@@ -350,7 +354,7 @@ impl RaptorApp {
         for y in 0..grid.ny {
             for x in 0..grid.nx {
                 let i = y * grid.nx + x;
-                let dst = ((grid.ny - 1 - y) * grid.nx + x) * 4;
+                let dst = i * 4;
                 if copper_only && grid.copper_mask[offset + i] == 0 {
                     rgba[dst + 3] = 0;
                     continue;
@@ -361,18 +365,69 @@ impl RaptorApp {
             }
         }
 
+        // 1-pass RGB dilation into adjacent transparent pixels prevents dark fringes on linear filtering.
+        if copper_only {
+            let src = rgba.clone();
+            for y in 0..grid.ny {
+                for x in 0..grid.nx {
+                    let i = y * grid.nx + x;
+                    let dst = i * 4;
+                    if src[dst + 3] > 0 {
+                        continue;
+                    }
+                    let mut sum = [0u32; 3];
+                    let mut cnt = 0u32;
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx_i = x as isize + dx;
+                            let ny_i = y as isize + dy;
+                            if nx_i >= 0
+                                && ny_i >= 0
+                                && nx_i < grid.nx as isize
+                                && ny_i < grid.ny as isize
+                            {
+                                let ni = (ny_i as usize * grid.nx + nx_i as usize) * 4;
+                                if src[ni + 3] > 0 {
+                                    sum[0] += src[ni] as u32;
+                                    sum[1] += src[ni + 1] as u32;
+                                    sum[2] += src[ni + 2] as u32;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        rgba[dst] = (sum[0] / cnt) as u8;
+                        rgba[dst + 1] = (sum[1] / cnt) as u8;
+                        rgba[dst + 2] = (sum[2] / cnt) as u8;
+                    }
+                }
+            }
+        }
+
         let min_xy = grid.origin_mm;
         let max_xy = [
             grid.origin_mm[0] + grid.nx as f32 * grid.cell_size_mm,
             grid.origin_mm[1] + grid.ny as f32 * grid.cell_size_mm,
         ];
+        let board_t = self.scene.board_thickness_mm.max(0.4);
+        let z_mm = if layer == 0 {
+            board_t + 0.056
+        } else if grid.num_layers > 1 && layer + 1 == grid.num_layers {
+            -0.056
+        } else {
+            grid.layer_z_mm[layer] + 0.024
+        };
         self.heatmap = Some(Arc::new(HeatmapOverlay {
             width: grid.nx as u32,
             height: grid.ny as u32,
             rgba,
             min_xy,
             max_xy,
-            z_mm: grid.layer_z_mm[layer] + 0.06,
+            z_mm,
             alpha: 0.88,
         }));
         self.heatmap_range = Some((mn, mx));
@@ -399,6 +454,7 @@ impl RaptorApp {
                     self.heatmap = None;
                     self.heatmap_range = None;
                     self.hotpaths.clear();
+                    self.hidden_zones.clear();
                     self.element_metrics.clear();
                     self.time_series.clear();
                     self.seed_default_probes();
@@ -436,6 +492,46 @@ impl RaptorApp {
                 }
             }
         }
+    }
+
+    fn build_source_markers(&self) -> Vec<SourceMarker> {
+        let Some(proj) = &self.project else {
+            return Vec::new();
+        };
+        let z_top = proj.stackup.total_thickness_mm;
+        let mut out = Vec::new();
+        for vs in &proj.boundary_conditions.voltage_sources {
+            if let Some(pid) = vs.pad_id
+                && let Some(pad) = proj.pads.iter().find(|p| p.id == pid)
+            {
+                let color = if vs.voltage_v.abs() < 1e-4 {
+                    [0.35, 0.80, 0.96, 1.0]
+                } else {
+                    [0.98, 0.78, 0.28, 1.0]
+                };
+                out.push(SourceMarker {
+                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], z_top],
+                    is_voltage: true,
+                    is_source: true,
+                    enabled: true,
+                    color,
+                });
+            }
+        }
+        for ld in &proj.boundary_conditions.current_loads {
+            if let Some(pid) = ld.pad_id
+                && let Some(pad) = proj.pads.iter().find(|p| p.id == pid)
+            {
+                out.push(SourceMarker {
+                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], z_top],
+                    is_voltage: false,
+                    is_source: false,
+                    enabled: true,
+                    color: [0.98, 0.48, 0.24, 1.0],
+                });
+            }
+        }
+        out
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
@@ -509,6 +605,11 @@ impl RaptorApp {
             }
         }
 
+        let source_markers: Vec<SourceMarker> = if self.show_source_markers {
+            self.build_source_markers()
+        } else {
+            Vec::new()
+        };
         let ghost_mode = self.prefs.visual_settings.auto_ghost_on_heatmap && self.heatmap.is_some();
         let cb = egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -519,12 +620,15 @@ impl RaptorApp {
                 camera: self.camera.clone(),
                 colors: self.prefs.ui_colors.clone(),
                 hidden_layers: self.hidden_layers.clone(),
+                hidden_zones: self.hidden_zones.clone(),
                 show_components: self.prefs.visual_settings.show_components,
                 show_probes: self.prefs.visual_settings.show_probes,
+                show_source_markers: self.show_source_markers,
                 ghost_mode,
                 ghost_opacity: self.prefs.visual_settings.ghost_board_opacity,
                 selected: self.selected,
                 probes: self.probes.clone(),
+                source_markers,
                 heatmap: self.heatmap.clone(),
             },
         );

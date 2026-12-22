@@ -8,6 +8,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
+const MSAA_SAMPLES: u32 = 4;
+
+/// 3D viewport marker for an active voltage source or current load/source attached to a pad.
+#[derive(Debug, Clone)]
+pub struct SourceMarker {
+    pub pos_mm: [f32; 3],
+    pub is_voltage: bool,
+    pub is_source: bool,
+    pub enabled: bool,
+    pub color: [f32; 4],
+}
+
 /// Pre-mapped RGBA heatmap image ready to upload cleanly to `Rgba8Unorm` texture.
 #[derive(Debug, Clone)]
 pub struct HeatmapOverlay {
@@ -63,6 +75,13 @@ struct DrawItem {
     transparent: bool,
 }
 
+struct UploadedLayerMesh {
+    layer_name: String,
+    is_substrate: bool,
+    zone_id: Option<u32>,
+    mesh: GpuMesh,
+}
+
 pub struct ViewportGpuState {
     target_format: wgpu::TextureFormat,
     pbr_pipeline: wgpu::RenderPipeline,
@@ -76,12 +95,13 @@ pub struct ViewportGpuState {
     blit_sampler: wgpu::Sampler,
 
     offscreen_size: [u32; 2],
+    msaa_color_view: Option<wgpu::TextureView>,
     color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
     blit_bg: Option<wgpu::BindGroup>,
 
     scene_version: u64,
-    layer_meshes: Vec<(String, bool, bool, GpuMesh)>,
+    layer_meshes: Vec<UploadedLayerMesh>,
     comp_meshes: Vec<GpuMesh>,
 }
 
@@ -117,6 +137,12 @@ impl ViewportGpuState {
             attributes: &v_attrs,
         };
 
+        let msaa_state = wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
         let mk_pbr = |label: &str, blend: wgpu::BlendState, depth_write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -149,7 +175,7 @@ impl ViewportGpuState {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: Default::default(),
+                multisample: msaa_state,
                 multiview_mask: None,
                 cache: None,
             })
@@ -235,7 +261,7 @@ impl ViewportGpuState {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
@@ -248,7 +274,7 @@ impl ViewportGpuState {
             ..Default::default()
         });
 
-        // Blit pipeline to composite offscreen 3D render into egui's RenderPass
+        // Blit pipeline to composite resolved offscreen 3D render into egui's RenderPass
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
@@ -323,6 +349,7 @@ impl ViewportGpuState {
             blit_bgl,
             blit_sampler,
             offscreen_size: [0, 0],
+            msaa_color_view: None,
             color_view: None,
             depth_view: None,
             blit_bg: None,
@@ -338,13 +365,26 @@ impl ViewportGpuState {
         if self.offscreen_size == [w, h] && self.color_view.is_some() {
             return;
         }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let msaa_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport_msaa_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_color_view = msaa_color_tex.create_view(&Default::default());
+
         let color_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport_color"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -353,21 +393,19 @@ impl ViewportGpuState {
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&Default::default());
+
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport_depth"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            size,
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: MSAA_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&Default::default());
+
         let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit_bg"),
             layout: &self.blit_bgl,
@@ -384,6 +422,7 @@ impl ViewportGpuState {
         });
 
         self.offscreen_size = [w, h];
+        self.msaa_color_view = Some(msaa_color_view);
         self.color_view = Some(color_view);
         self.depth_view = Some(depth_view);
         self.blit_bg = Some(blit_bg);
@@ -403,12 +442,12 @@ impl ViewportGpuState {
             if lm.mesh.is_empty() {
                 continue;
             }
-            self.layer_meshes.push((
-                lm.layer_name.clone(),
-                lm.is_substrate,
-                lm.is_copper,
-                upload_mesh(device, &lm.mesh),
-            ));
+            self.layer_meshes.push(UploadedLayerMesh {
+                layer_name: lm.layer_name.clone(),
+                is_substrate: lm.is_substrate,
+                zone_id: lm.zone_id,
+                mesh: upload_mesh(device, &lm.mesh),
+            });
         }
         self.comp_meshes = scene
             .component_meshes
@@ -437,7 +476,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &MeshData) -> GpuMesh {
     }
 }
 
-/// Custom `egui_wgpu` paint callback rendering the full 3D PCB into an offscreen Z-buffered texture.
+/// Custom `egui_wgpu` paint callback rendering the full 3D PCB into a 4x MSAA Z-buffered texture.
 pub struct PcbViewportCallback {
     pub scene: Arc<AssembledScene>,
     pub scene_version: u64,
@@ -445,12 +484,15 @@ pub struct PcbViewportCallback {
     pub camera: OrbitCamera,
     pub colors: UiColorSchema,
     pub hidden_layers: HashSet<String>,
+    pub hidden_zones: HashSet<u32>,
     pub show_components: bool,
     pub show_probes: bool,
+    pub show_source_markers: bool,
     pub ghost_mode: bool,
     pub ghost_opacity: f32,
     pub selected: Option<ElementId>,
     pub probes: Vec<Probe>,
+    pub source_markers: Vec<SourceMarker>,
     pub heatmap: Option<Arc<HeatmapOverlay>>,
 }
 
@@ -528,12 +570,31 @@ impl CallbackTrait for PcbViewportCallback {
             }
         };
 
-        // Layer meshes
-        for (lname, is_sub, _is_cu, gpu_m) in &state.layer_meshes {
-            if self.hidden_layers.contains(lname) {
+        // Layer & per-zone copper pour meshes
+        for lm in &state.layer_meshes {
+            if self.hidden_layers.contains(&lm.layer_name) {
                 continue;
             }
-            let alpha = if *is_sub && self.ghost_mode {
+            if let Some(zid) = lm.zone_id
+                && self.hidden_zones.contains(&zid)
+            {
+                continue;
+            }
+            let is_zone_sel = lm.zone_id.is_some()
+                && self.selected == lm.zone_id.map(ElementId::Zone);
+            let tint = if is_zone_sel {
+                [
+                    0.55 + accent[0] * 0.55,
+                    0.55 + accent[1] * 0.55,
+                    0.55 + accent[2] * 0.55,
+                    1.0,
+                ]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            };
+            let alpha = if is_zone_sel {
+                1.0
+            } else if lm.is_substrate && self.ghost_mode {
                 ghost_alpha * 0.85
             } else if self.ghost_mode {
                 ghost_alpha
@@ -541,18 +602,18 @@ impl CallbackTrait for PcbViewportCallback {
                 1.0
             };
             draws.push(mk_draw(
-                &gpu_m.vb,
-                &gpu_m.ib,
-                gpu_m.index_count,
+                &lm.mesh.vb,
+                &lm.mesh.ib,
+                lm.mesh.index_count,
                 Mat4::IDENTITY,
-                [1.0, 1.0, 1.0, 1.0],
-                ghost_desat,
+                tint,
+                if is_zone_sel { 0.0 } else { ghost_desat },
                 alpha,
                 false,
             ));
         }
 
-        // Instanced 3D components
+        // Instanced 3D components (real KiCad VRML models or IPC fallback)
         if self.show_components {
             for inst in &self.scene.instances {
                 if self.hidden_layers.contains(&inst.layer_name) {
@@ -585,22 +646,22 @@ impl CallbackTrait for PcbViewportCallback {
             }
         }
 
-        // Selection highlight translucent bounding box
+        // Translucent overlay meshes: selection highlight, probe rings, source markers, axes
         let mut temp_meshes: Vec<(GpuMesh, Mat4, [f32; 4], f32, bool)> = Vec::new();
         if let Some(sel_id) = self.selected
             && let Some((_, mn, mx)) = self.scene.element_bounds.iter().find(|(id, _, _)| *id == sel_id)
         {
             let mut m = MeshData::default();
-            let pad = 0.25f32;
+            let pad = 0.20f32;
             m.push_box(
                 [mn[0] - pad, mn[1] - pad, mn[2] - pad],
                 [mx[0] + pad, mx[1] + pad, mx[2] + pad],
-                [accent[0], accent[1], accent[2], 0.32],
+                [accent[0], accent[1], accent[2], 0.24],
             );
             temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
         }
 
-        // Translucent 3D probe disks/spheres showing exact capture radius
+        // Probes rendered as crisp thin annular rings + faint center fill + tall slender beacon pin
         if self.show_probes {
             for probe in &self.probes {
                 if !probe.enabled {
@@ -611,24 +672,53 @@ impl CallbackTrait for PcbViewportCallback {
                 let mut m = MeshData::default();
                 let [px, py, pz] = probe.position_mm;
                 let r = probe.radius_mm.max(0.4);
-                let fill = [pc[0], pc[1], pc[2], if is_sel { 0.42 } else { 0.26 }];
-                let core = [pc[0], pc[1], pc[2], 0.92];
+                let ring_col = [pc[0], pc[1], pc[2], if is_sel { 0.92 } else { 0.78 }];
+                let fill_col = [pc[0], pc[1], pc[2], if is_sel { 0.20 } else { 0.10 }];
+                let pin_col = [pc[0], pc[1], pc[2], 0.95];
                 match probe.scope {
                     ProbeScope::LayerDisk { .. } => {
-                        m.push_cylinder(px, py, pz + 0.04, pz + 0.32, r, 28, fill);
-                        m.push_cylinder(px, py, pz + 0.04, pz + 1.8, (r * 0.14).clamp(0.18, 0.55), 14, core);
+                        let z_ring = pz + 0.06;
+                        m.push_annular_ring(px, py, z_ring, z_ring + 0.10, r * 0.86, r, 36, ring_col);
+                        m.push_cylinder(px, py, z_ring - 0.008, z_ring + 0.008, r * 0.85, 32, fill_col);
+                        m.push_cylinder(px, py, z_ring, z_ring + 3.6, (r * 0.07).clamp(0.10, 0.24), 12, pin_col);
                     }
                     ProbeScope::Sphere3D => {
-                        m.push_cylinder(px, py, pz - r * 0.5, pz + r * 0.5, r, 28, fill);
-                        m.push_cylinder(px, py, pz - r * 0.75, pz + r * 0.75, r * 0.65, 24, fill);
-                        m.push_cylinder(px, py, pz - 0.5, pz + 2.2, (r * 0.14).clamp(0.18, 0.55), 14, core);
+                        m.push_annular_ring(px, py, pz - 0.08, pz + 0.08, r * 0.88, r, 36, ring_col);
+                        m.push_annular_ring(px, py, pz - r * 0.45, pz - r * 0.35, r * 0.72, r * 0.82, 32, fill_col);
+                        m.push_annular_ring(px, py, pz + r * 0.35, pz + r * 0.45, r * 0.72, r * 0.82, 32, fill_col);
+                        m.push_cylinder(px, py, pz - 0.3, pz + 3.8, (r * 0.07).clamp(0.10, 0.24), 12, pin_col);
                     }
                 }
                 temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
             }
         }
 
-        // Subtle reference coordinate axes at board origin
+        // Source / Load terminal markers attached to connector pads
+        if self.show_source_markers {
+            for sm in &self.source_markers {
+                if !sm.enabled {
+                    continue;
+                }
+                let mut m = MeshData::default();
+                let [px, py, pz] = sm.pos_mm;
+                let col = sm.color;
+                let ring_col = [col[0], col[1], col[2], 0.90];
+                let z_base = pz + 0.07;
+                if sm.is_voltage {
+                    m.push_annular_ring(px, py, z_base, z_base + 0.14, 1.05, 1.45, 24, ring_col);
+                    m.push_cylinder(px, py, z_base, z_base + 2.8, 0.14, 12, ring_col);
+                } else {
+                    // Current source/load marker: distinct outer collar
+                    m.push_annular_ring(px, py, z_base, z_base + 0.14, 1.35, 1.75, 24, ring_col);
+                    let cap_z = if sm.is_source { z_base + 2.2 } else { z_base + 1.1 };
+                    m.push_cylinder(px, py, z_base, cap_z, 0.13, 12, ring_col);
+                    m.push_cylinder(px, py, cap_z, cap_z + 0.45, 0.38, 16, ring_col);
+                }
+                temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
+            }
+        }
+
+        // Reference coordinate axes at board origin
         {
             let mut axes = MeshData::default();
             let o = Vec3::new(self.scene.board_min_mm[0] - 2.0, self.scene.board_min_mm[1] - 2.0, 0.1);
@@ -642,7 +732,7 @@ impl CallbackTrait for PcbViewportCallback {
             draws.push(mk_draw(&gm.vb, &gm.ib, gm.index_count, *xform, *tint, 0.0, *alpha, *unlit));
         }
 
-        // Optional heatmap quad
+        // Optional heatmap quad (uses exact hm.z_mm without double offset)
         let hm_draw = self.heatmap.as_ref().map(|hm| {
             let tex = device.create_texture_with_data(
                 queue,
@@ -684,7 +774,7 @@ impl CallbackTrait for PcbViewportCallback {
             });
             let [x0, y0] = hm.min_xy;
             let [x1, y1] = hm.max_xy;
-            let z = hm.z_mm + 0.08;
+            let z = hm.z_mm;
             let verts = [
                 HmVertex { pos: [x0, y0, z], uv: [0.0, 0.0] },
                 HmVertex { pos: [x1, y0, z], uv: [1.0, 0.0] },
@@ -701,16 +791,17 @@ impl CallbackTrait for PcbViewportCallback {
             (vb, bg, ub)
         });
 
-        // Execute offscreen Z-buffered 3D render pass
-        let color_view = state.color_view.as_ref().unwrap();
+        // Execute offscreen 4x MSAA Z-buffered 3D render pass, resolving into color_view
+        let msaa_view = state.msaa_color_view.as_ref().unwrap();
+        let resolve_view = state.color_view.as_ref().unwrap();
         let depth_view = state.depth_view.as_ref().unwrap();
         {
             let mut rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raptor_3d_offscreen"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: msaa_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: bg_bot[0] as f64,
@@ -718,14 +809,14 @@ impl CallbackTrait for PcbViewportCallback {
                             b: bg_bot[2] as f64,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -753,7 +844,7 @@ impl CallbackTrait for PcbViewportCallback {
                 rpass.draw(0..6, 0..1);
             }
 
-            // 3. Transparent pass (ghosted board, selection box, probe halos)
+            // 3. Transparent pass (ghosted board, selection box, probe rings, source markers)
             rpass.set_pipeline(&state.pbr_trans_pipeline);
             for d in &draws {
                 if d.transparent {
@@ -764,7 +855,6 @@ impl CallbackTrait for PcbViewportCallback {
                 }
             }
         }
-        // Keep uniform buffers alive until submission completes (wgpu holds Arc refs via queue).
         let _ = draws;
         Vec::new()
     }

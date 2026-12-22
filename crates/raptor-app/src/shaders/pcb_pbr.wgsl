@@ -36,7 +36,7 @@ fn vs_main(inp: VsIn) -> VsOut {
 }
 
 @fragment
-fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(inp: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     var base_rgb = inp.color.rgb;
     if (u.params.x > 0.01) {
         let luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
@@ -47,18 +47,21 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(base_rgb, inp.color.a * u.params.y);
     }
 
-    let n = normalize(inp.world_n);
-    let l1 = normalize(u.light_dir.xyz);
-    let l2 = normalize(vec3<f32>(-0.6, -0.5, 0.65));
+    let raw_n = normalize(inp.world_n);
+    let n = select(-raw_n, raw_n, is_front);
+    let l_key = normalize(u.light_dir.xyz);
+    let l_fill = normalize(vec3<f32>(-0.65, -0.45, 0.62));
+    let l_rim = normalize(vec3<f32>(0.1, -0.85, 0.45));
     let v = normalize(u.eye_pos.xyz - inp.world_pos);
 
-    let ndl1 = max(dot(n, l1), 0.0);
-    let ndl2 = max(dot(n, l2), 0.0) * 0.42;
-    let hemi = 0.24 + 0.14 * (n.z * 0.5 + 0.5);
+    let ndl_key = max(dot(n, l_key), 0.0);
+    let ndl_fill = max(dot(n, l_fill), 0.0) * 0.38;
+    let hemi = 0.28 + 0.14 * (n.z * 0.5 + 0.5);
 
-    let h = normalize(l1 + v);
-    let spec = pow(max(dot(n, h), 0.0), 36.0) * 0.28;
+    let h = normalize(l_key + v);
+    let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.34;
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim), 0.0) * 0.18;
 
-    let lit = base_rgb * (hemi + ndl1 * 0.82 + ndl2) + vec3<f32>(spec);
+    let lit = base_rgb * (hemi + ndl_key * 0.78 + ndl_fill) + vec3<f32>(spec + rim);
     return vec4<f32>(lit, inp.color.a * u.params.y);
 }

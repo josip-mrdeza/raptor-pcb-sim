@@ -19,7 +19,12 @@ fn test_board_extrusion_and_ipc_procedural_models() {
     .expect("assemble scene");
 
     assert!(!scene.layer_meshes.is_empty());
-    assert_eq!(scene.instances.len(), project.footprints.len());
+    let expected_bodies = project
+        .footprints
+        .iter()
+        .filter(|f| !f.library_id.to_ascii_uppercase().contains("MOUNTINGHOLE"))
+        .count();
+    assert_eq!(scene.instances.len(), expected_bodies);
     for inst in &scene.instances {
         let m = &scene.component_meshes[inst.mesh_idx];
         assert!(!m.is_empty(), "empty mesh for {:?}", inst.element_id);
