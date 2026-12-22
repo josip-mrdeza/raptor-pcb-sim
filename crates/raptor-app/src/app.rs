@@ -399,8 +399,8 @@ impl RaptorApp {
                             }
                         }
                     }
-                    if cnt > 0 {
-                        rgba[dst] = (sum[0] / cnt) as u8;
+                    if let Some(r) = sum[0].checked_div(cnt) {
+                        rgba[dst] = r as u8;
                         rgba[dst + 1] = (sum[1] / cnt) as u8;
                         rgba[dst + 2] = (sum[2] / cnt) as u8;
                     }
@@ -502,39 +502,113 @@ impl RaptorApp {
             return Vec::new();
         };
         let z_top = proj.stackup.total_thickness_mm;
+        let pad_z = |layers: &[String]| -> f32 {
+            if layers.iter().any(|l| l == "F.Cu" || l == "*.Cu") {
+                z_top
+            } else {
+                0.0
+            }
+        };
         let mut out = Vec::new();
         for vs in &proj.boundary_conditions.voltage_sources {
+            if !vs.enabled {
+                continue;
+            }
             if let Some(pid) = vs.pad_id
                 && let Some(pad) = proj.pads.iter().find(|p| p.id == pid)
             {
                 let color = if vs.voltage_v.abs() < 1e-4 {
-                    [0.35, 0.80, 0.96, 1.0]
+                    [0.35, 0.80, 0.96, 1.0] // GND cyan-blue
                 } else {
-                    [0.98, 0.78, 0.28, 1.0]
+                    [0.98, 0.78, 0.28, 1.0] // Voltage rail gold
                 };
                 out.push(SourceMarker {
-                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], z_top],
+                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], pad_z(&pad.layers)],
                     is_voltage: true,
                     is_source: true,
-                    enabled: true,
+                    enabled: vs.enabled,
                     color,
                 });
             }
         }
         for ld in &proj.boundary_conditions.current_loads {
+            if !ld.enabled {
+                continue;
+            }
             if let Some(pid) = ld.pad_id
                 && let Some(pad) = proj.pads.iter().find(|p| p.id == pid)
             {
+                let color = if ld.is_source {
+                    [0.45, 0.95, 0.62, 1.0] // Current source emerald
+                } else {
+                    [0.98, 0.48, 0.24, 1.0] // Current sink/load orange
+                };
                 out.push(SourceMarker {
-                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], z_top],
+                    pos_mm: [pad.pos_mm[0], pad.pos_mm[1], pad_z(&pad.layers)],
                     is_voltage: false,
-                    is_source: false,
-                    enabled: true,
-                    color: [0.98, 0.48, 0.24, 1.0],
+                    is_source: ld.is_source,
+                    enabled: ld.enabled,
+                    color,
                 });
             }
         }
         out
+    }
+
+    pub fn attach_voltage_source(
+        &mut self,
+        net_id: u32,
+        footprint_id: Option<u32>,
+        pad_id: Option<u32>,
+        voltage_v: f32,
+        name: String,
+    ) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        proj.boundary_conditions
+            .voltage_sources
+            .push(pcb_core::VoltageSource {
+                name,
+                net_id,
+                footprint_id,
+                pad_id,
+                voltage_v,
+                series_resistance_ohm: 0.0,
+                enabled: true,
+            });
+        self.status_msg = format!("Attached voltage source ({voltage_v:.2} V).");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_current_load(
+        &mut self,
+        net_id: u32,
+        footprint_id: Option<u32>,
+        pad_id: Option<u32>,
+        return_pad_id: Option<u32>,
+        is_source: bool,
+        current_a: f32,
+        name: String,
+    ) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        proj.boundary_conditions
+            .current_loads
+            .push(pcb_core::CurrentLoad {
+                name,
+                net_id,
+                footprint_id,
+                pad_id,
+                return_pad_id,
+                is_source,
+                current_a,
+                waveform: pcb_core::LoadWaveform::Constant,
+                enabled: true,
+            });
+        let kind = if is_source { "source" } else { "load" };
+        self.status_msg = format!("Attached current {kind} ({current_a:.2} A).");
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {

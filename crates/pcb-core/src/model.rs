@@ -191,35 +191,169 @@ impl Net {
         if up.is_empty() {
             return NetClassHint::Signal;
         }
-        if up == "GND"
-            || up == "AGND"
-            || up == "DGND"
-            || up == "PGND"
-            || up == "VSS"
-            || up == "0V"
-            || up.ends_with("_GND")
-            || up.starts_with("GND_")
-        {
+        // Strip leading KiCad sheet path (e.g. "/Power/GND" -> "GND")
+        let base = up.rsplit('/').next().unwrap_or(&up);
+
+        // Exact ground/reference matches
+        if matches!(
+            base,
+            "GND"
+                | "AGND"
+                | "DGND"
+                | "PGND"
+                | "SGND"
+                | "CGND"
+                | "FGND"
+                | "EGND"
+                | "MGND"
+                | "EARTH"
+                | "CHASSIS"
+                | "VSS"
+                | "VSSA"
+                | "VSSD"
+                | "AVSS"
+                | "DVSS"
+                | "COM"
+                | "COMMON"
+                | "0V"
+                | "RTN"
+                | "RETURN"
+                | "GNDREF"
+                | "BAT-"
+                | "VIN-"
+                | "VOUT-"
+                | "VBAT-"
+        ) {
             return NetClassHint::Ground;
         }
-        if up.starts_with('+')
-            || up == "VCC"
-            || up == "VDD"
-            || up == "VBUS"
-            || up == "VBAT"
-            || up == "VIN"
-            || up == "VOUT"
-            || up.starts_with("PWR")
-            || up.ends_with("V") && up.chars().any(|c| c.is_ascii_digit())
-            || up.contains("3V3")
-            || up.contains("5V")
-            || up.contains("12V")
-            || up.contains("24V")
+
+        // Token-based ground detection
+        let tokens: Vec<&str> = base
+            .split(['_', '-', '/', '.', ' '])
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "GND" | "AGND" | "DGND" | "PGND" | "SGND" | "CGND" | "FGND" | "VSS" | "VSSA"
+                    | "VSSD" | "AVSS" | "DVSS" | "EARTH" | "CHASSIS" | "GNDREF" | "RTN" | "RETURN"
+                    | "0V"
+            ) || t.ends_with("GND")
+                || t.starts_with("GND")
+        }) {
+            return NetClassHint::Ground;
+        }
+
+        // Power / voltage rail detection
+        if base.starts_with('+')
+            || matches!(
+                base,
+                "VCC" | "VDD" | "VDDA" | "VDDD" | "VDDIO" | "AVDD" | "DVDD" | "VEE" | "VBUS"
+                    | "VBAT" | "VIN" | "VOUT" | "VREG" | "VREF" | "VMOT" | "VPWR" | "VSYS" | "VBATT"
+            )
+            || base.starts_with("PWR")
+            || base.starts_with("VCC")
+            || base.starts_with("VDD")
+            || base.starts_with("VBUS")
+            || base.starts_with("VBAT")
+            || guess_rail_voltage(name).is_some()
         {
             return NetClassHint::Power;
         }
         NetClassHint::Signal
     }
+}
+
+/// Attempts to parse a nominal DC rail voltage [V] from a KiCad net name.
+/// Supports ground (`0.0 V`), `+3V3`, `-12V`, `1V25`, `0V85`, `3.3V`, `24V`, `P3V3`, `N5V`,
+/// and common rail names (`VBUS`, `VCC`, `VDD`, `VBAT`, `VIN`, `VOUT`, `VEE`).
+pub fn guess_rail_voltage(name: &str) -> Option<f32> {
+    let raw = name.trim().to_ascii_uppercase();
+    let base = raw.rsplit('/').next().unwrap_or(&raw);
+    if base.is_empty() {
+        return None;
+    }
+
+    // Check explicit ground names first -> 0.0 V
+    if matches!(
+        base,
+        "GND" | "AGND" | "DGND" | "PGND" | "SGND" | "CGND" | "FGND" | "EARTH" | "CHASSIS" | "VSS"
+            | "VSSA" | "VSSD" | "AVSS" | "DVSS" | "COM" | "0V" | "RTN" | "RETURN" | "GNDREF"
+            | "BAT-" | "VIN-" | "VOUT-"
+    ) || base.ends_with("_GND")
+        || base.starts_with("GND_")
+    {
+        return Some(0.0);
+    }
+
+    // Scan tokens for voltage literals like `+3V3`, `-12V`, `1V25`, `0V85`, `3.3V`, `P3V3`, `N5V`
+    for tok in base
+        .split(['_', '/', ' '])
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(v) = parse_voltage_token(tok) {
+            return Some(v);
+        }
+    }
+
+    match base {
+        "VBUS" => Some(5.0),
+        "VCC" | "VDD" | "VDDA" | "VDDD" | "VDDIO" | "AVDD" | "DVDD" => Some(3.3),
+        "VBAT" | "VBATT" => Some(3.7),
+        "VIN" => Some(12.0),
+        "VOUT" => Some(5.0),
+        "VEE" => Some(-5.0),
+        _ => None,
+    }
+}
+
+fn parse_voltage_token(tok: &str) -> Option<f32> {
+    let (sign, s) = if let Some(rest) = tok.strip_prefix('+') {
+        (1.0f32, rest)
+    } else if let Some(rest) = tok.strip_prefix('-') {
+        (-1.0f32, rest)
+    } else if let Some(rest) = tok.strip_prefix('P')
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        (1.0f32, rest)
+    } else if let Some(rest) = tok.strip_prefix('N')
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        (-1.0f32, rest)
+    } else {
+        (1.0f32, tok)
+    };
+
+    // Pattern 1: `<int>V<frac>` (e.g. `3V3`, `1V25`, `0V85`, `5V0`)
+    if let Some((a, b)) = s.split_once('V')
+        && !a.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+    {
+        if b.is_empty() {
+            let v: f32 = a.parse().ok()?;
+            if (0.0..=1000.0).contains(&v) {
+                return Some(sign * v);
+            }
+        } else if b.bytes().all(|c| c.is_ascii_digit()) && b.len() <= 3 {
+            let v: f32 = format!("{a}.{b}").parse().ok()?;
+            if (0.0..=1000.0).contains(&v) {
+                return Some(sign * v);
+            }
+        }
+    }
+
+    // Pattern 2: `<float>V` (e.g. `3.3V`, `24V`, `12.0V`)
+    if let Some(num) = s.strip_suffix('V')
+        && !num.is_empty()
+        && num.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    {
+        let v: f32 = num.parse().ok()?;
+        if (0.0..=1000.0).contains(&v) {
+            return Some(sign * v);
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -277,6 +411,48 @@ pub struct Footprint {
     pub power_dissipation_w: f32,
     pub dnp: bool,
     pub model_source: ModelSource,
+}
+
+impl Footprint {
+    /// Returns `true` when this footprint is a connector, terminal block, pin header, USB/barrel
+    /// jack, or similar external power/signal interface where sources and loads can be attached.
+    pub fn is_connector(&self) -> bool {
+        let lib = self.library_id.to_ascii_lowercase();
+        let ref_pfx: String = self
+            .reference
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if lib.contains("mountinghole") || ref_pfx == "H" || ref_pfx == "MH" {
+            return false;
+        }
+        if matches!(
+            ref_pfx.as_str(),
+            "J" | "P" | "CN" | "CON" | "CONN" | "TB" | "HDR" | "USB" | "X"
+        ) {
+            return true;
+        }
+        let val = self.value.to_ascii_lowercase();
+        [
+            "connector",
+            "terminalblock",
+            "pinheader",
+            "pinsocket",
+            "barreljack",
+            "usb",
+            "jst",
+            "molex",
+            "phoenix",
+            "header",
+            "jack",
+            "xt30",
+            "xt60",
+            "xt90",
+        ]
+        .iter()
+        .any(|kw| lib.contains(kw) || val.contains(kw))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,10 +545,132 @@ pub struct CopperZone {
     pub filled_polygons: Vec<Vec<[f32; 2]>>,
 }
 
+impl CopperZone {
+    /// Returns the total copper area [mm²] using `filled_polygons` when available, else `outline`.
+    pub fn area_mm2(&self) -> f32 {
+        let polys = if !self.filled_polygons.is_empty() {
+            &self.filled_polygons
+        } else if self.outline.len() >= 3 {
+            std::slice::from_ref(&self.outline)
+        } else {
+            return 0.0;
+        };
+        polys.iter().map(|p| poly_abs_area(p)).sum()
+    }
+
+    /// Returns the centroid of the zone's bounding box in world mm.
+    pub fn center_mm(&self) -> [f32; 2] {
+        let polys = if !self.filled_polygons.is_empty() {
+            &self.filled_polygons
+        } else if self.outline.len() >= 3 {
+            std::slice::from_ref(&self.outline)
+        } else {
+            return [0.0, 0.0];
+        };
+        let mut mn = [f32::INFINITY; 2];
+        let mut mx = [f32::NEG_INFINITY; 2];
+        for p in polys {
+            for &[x, y] in p {
+                mn[0] = mn[0].min(x);
+                mn[1] = mn[1].min(y);
+                mx[0] = mx[0].max(x);
+                mx[1] = mx[1].max(y);
+            }
+        }
+        if mn[0].is_finite() {
+            [0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1])]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+}
+
+fn poly_abs_area(poly: &[[f32; 2]]) -> f32 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    (0.5 * sum).abs()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddedAsset {
     pub name: String,
     pub asset_type: String,
     pub bytes: Vec<u8>,
     pub checksum_ok: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_net_classification_and_voltage_guessing() {
+        for gnd in ["GND", "AGND", "DGND", "PGND", "VSS", "0V", "PWR_GND", "GND_ISO", "/Sheet/GND", "BAT-", "RTN"] {
+            assert_eq!(Net::classify_name(gnd), NetClassHint::Ground, "expected Ground for {gnd}");
+            assert_eq!(guess_rail_voltage(gnd), Some(0.0), "expected 0.0V for {gnd}");
+        }
+
+        assert_eq!(Net::classify_name("+3V3"), NetClassHint::Power);
+        assert_eq!(guess_rail_voltage("+3V3"), Some(3.3));
+        assert_eq!(Net::classify_name("-12V"), NetClassHint::Power);
+        assert_eq!(guess_rail_voltage("-12V"), Some(-12.0));
+        assert_eq!(guess_rail_voltage("1V25"), Some(1.25));
+        assert_eq!(guess_rail_voltage("0V85"), Some(0.85));
+        assert_eq!(guess_rail_voltage("+24V"), Some(24.0));
+        assert_eq!(guess_rail_voltage("VBUS"), Some(5.0));
+        assert_eq!(guess_rail_voltage("3.3V"), Some(3.3));
+        assert_eq!(guess_rail_voltage("N5V"), Some(-5.0));
+        assert_eq!(guess_rail_voltage("P3V3"), Some(3.3));
+
+        for sig in ["SW", "GATE_H", "FB", "LED_A", "SPI_CLK", "SDA", ""] {
+            assert_eq!(Net::classify_name(sig), NetClassHint::Signal, "expected Signal for {sig}");
+        }
+    }
+
+    #[test]
+    fn test_footprint_is_connector_and_zone_area() {
+        let mk = |r: &str, lib: &str, val: &str| Footprint {
+            id: 1,
+            uuid: String::new(),
+            reference: r.into(),
+            value: val.into(),
+            library_id: lib.into(),
+            layer_name: "F.Cu".into(),
+            pos_mm: [0.0, 0.0],
+            rotation_deg: 0.0,
+            pad_ids: Vec::new(),
+            courtyard_local_mm: None,
+            model_refs: Vec::new(),
+            properties: BTreeMap::new(),
+            power_dissipation_w: 0.0,
+            dnp: false,
+            model_source: ModelSource::ProceduralIpc,
+        };
+        assert!(mk("J1", "TerminalBlock_Phoenix:MKDS_1x02", "VIN").is_connector());
+        assert!(mk("P2", "Connector_PinHeader:1x04", "HDR").is_connector());
+        assert!(mk("CN1", "Connector_USB:USB_C", "USB").is_connector());
+        assert!(!mk("H1", "MountingHole:MountingHole_3.2mm_M3", "M3").is_connector());
+        assert!(!mk("Q1", "Package_TO_SOT_SMD:TO-252-2", "MOSFET").is_connector());
+        assert!(!mk("R1", "Resistor_SMD:R_0805", "10k").is_connector());
+
+        let z = CopperZone {
+            id: 1,
+            uuid: String::new(),
+            net_id: 1,
+            net_name: "GND".into(),
+            layer_name: "In1.Cu".into(),
+            is_keepout: false,
+            outline: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]],
+            filled_polygons: Vec::new(),
+        };
+        assert!((z.area_mm2() - 50.0).abs() < 1e-3);
+        assert_eq!(z.center_mm(), [5.0, 2.5]);
+    }
 }

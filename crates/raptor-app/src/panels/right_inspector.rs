@@ -243,6 +243,61 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                         }
                     }
                 }
+                // Pins & Attach Source / Load table for the selected footprint
+                let fp_pins: Vec<(u32, String, u32, String)> = app
+                    .project
+                    .as_ref()
+                    .map(|p| {
+                        p.pads
+                            .iter()
+                            .filter(|pd| pd.footprint_id == fid)
+                            .map(|pd| (pd.id, pd.number.clone(), pd.net_id, p.net_name(pd.net_id).to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let fp_ref = app
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.footprints.iter().find(|f| f.id == fid))
+                    .map(|f| f.reference.clone())
+                    .unwrap_or_default();
+                if !fp_pins.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Pins & Attach Source / Load").strong());
+                    let mut attach_v = None;
+                    let mut attach_i = None;
+                    for (pad_id, num, net_id, net_name) in &fp_pins {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Pin {num}: {net_name}"));
+                            if ui.small_button("+V").clicked() {
+                                let v = pcb_core::guess_rail_voltage(net_name).unwrap_or(5.0);
+                                attach_v = Some((*net_id, *pad_id, v, format!("{fp_ref}.{num} {net_name}")));
+                            }
+                            if ui.small_button("+I").clicked() {
+                                attach_i = Some((*net_id, *pad_id, format!("{fp_ref}.{num} {net_name}")));
+                            }
+                        });
+                    }
+                    if let Some((nid, pid, v, name)) = attach_v {
+                        app.attach_voltage_source(nid, Some(fid), Some(pid), v, name);
+                    }
+                    if let Some((nid, pid, name)) = attach_i {
+                        let ret = app.project.as_ref().and_then(|p| {
+                            p.pads
+                                .iter()
+                                .find(|pd| {
+                                    pd.footprint_id == fid
+                                        && pd.id != pid
+                                        && p.nets
+                                            .iter()
+                                            .find(|n| n.id == pd.net_id)
+                                            .is_some_and(|n| n.hint == pcb_core::NetClassHint::Ground)
+                                })
+                                .map(|pd| pd.id)
+                        });
+                        app.attach_current_load(nid, Some(fid), Some(pid), ret, false, 1.0, name);
+                    }
+                }
             }
             ElementId::Segment(sid) => {
                 if let Some(proj) = &app.project
@@ -268,22 +323,55 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                 }
             }
             ElementId::Pad(pid) => {
+                let mut attach_v = None;
+                let mut attach_i = None;
                 if let Some(proj) = &app.project
                     && let Some(p) = proj.pads.iter().find(|p| p.id == pid)
                 {
+                    let nname = proj.net_name(p.net_id).to_string();
                     ui.label(format!("Pad #: {}", p.number));
-                    ui.label(format!("Net: {} (#{})", proj.net_name(p.net_id), p.net_id));
+                    ui.label(format!("Net: {nname} (#{})", p.net_id));
                     ui.label(format!("Size: {:.2} × {:.2} mm", p.size_mm[0], p.size_mm[1]));
                     ui.label(format!("Layers: {}", p.layers.join(", ")));
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Attach Voltage Source").clicked() {
+                            let v = pcb_core::guess_rail_voltage(&nname).unwrap_or(5.0);
+                            attach_v = Some((p.net_id, p.footprint_id, v, format!("Pad {} ({nname})", p.number)));
+                        }
+                        if ui.button("+ Attach Current Source/Load").clicked() {
+                            attach_i = Some((p.net_id, p.footprint_id, format!("Pad {} ({nname})", p.number)));
+                        }
+                    });
+                }
+                if let Some((nid, fid, v, name)) = attach_v {
+                    app.attach_voltage_source(nid, Some(fid), Some(pid), v, name);
+                }
+                if let Some((nid, fid, name)) = attach_i {
+                    app.attach_current_load(nid, Some(fid), Some(pid), None, false, 1.0, name);
                 }
             }
             ElementId::Zone(zid) => {
                 if let Some(proj) = &app.project
                     && let Some(z) = proj.zones.iter().find(|z| z.id == zid)
                 {
+                    let hint = proj
+                        .nets
+                        .iter()
+                        .find(|n| n.id == z.net_id)
+                        .map(|n| format!("{:?}", n.hint))
+                        .unwrap_or_else(|| "Signal".to_string());
                     ui.label(format!("Layer: {}", z.layer_name));
-                    ui.label(format!("Net: {} (#{})", z.net_name, z.net_id));
+                    ui.label(format!("Net: {} (#{}) [{hint}]", z.net_name, z.net_id));
+                    ui.label(format!("Copper Area: {:.1} mm²", z.area_mm2()));
                     ui.label(format!("Filled Polygons: {}", z.filled_polygons.len()));
+                    let mut vis = !app.hidden_zones.contains(&zid);
+                    if ui.checkbox(&mut vis, "Visible in 3D").changed() {
+                        if vis {
+                            app.hidden_zones.remove(&zid);
+                        } else {
+                            app.hidden_zones.insert(zid);
+                        }
+                    }
                 }
             }
             ElementId::Probe(pid) => {
@@ -319,16 +407,48 @@ fn draw_boundary_summary(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32
         return;
     };
     ui.label(RichText::new("Boundary Conditions").strong().color(accent));
-    for vs in &mut proj.boundary_conditions.voltage_sources {
+    let mut del_vs = None;
+    let mut del_ld = None;
+    for (idx, vs) in proj
+        .boundary_conditions
+        .voltage_sources
+        .iter_mut()
+        .enumerate()
+    {
         ui.horizontal(|ui| {
+            ui.checkbox(&mut vs.enabled, "");
             ui.label(&vs.name);
             ui.add(egui::DragValue::new(&mut vs.voltage_v).speed(0.1).suffix(" V"));
+            if ui.small_button("×").clicked() {
+                del_vs = Some(idx);
+            }
         });
     }
-    for ld in &mut proj.boundary_conditions.current_loads {
+    for (idx, ld) in proj
+        .boundary_conditions
+        .current_loads
+        .iter_mut()
+        .enumerate()
+    {
         ui.horizontal(|ui| {
+            ui.checkbox(&mut ld.enabled, "");
+            if ui
+                .small_button(if ld.is_source { "Src" } else { "Sink" })
+                .clicked()
+            {
+                ld.is_source = !ld.is_source;
+            }
             ui.label(&ld.name);
-            ui.add(egui::DragValue::new(&mut ld.current_a).speed(0.1).suffix(" A"));
+            ui.add(egui::DragValue::new(&mut ld.current_a).speed(0.1).range(0.0..=100.0).suffix(" A"));
+            if ui.small_button("×").clicked() {
+                del_ld = Some(idx);
+            }
         });
+    }
+    if let Some(i) = del_vs {
+        proj.boundary_conditions.voltage_sources.remove(i);
+    }
+    if let Some(i) = del_ld {
+        proj.boundary_conditions.current_loads.remove(i);
     }
 }

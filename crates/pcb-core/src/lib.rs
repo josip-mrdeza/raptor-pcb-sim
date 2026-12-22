@@ -20,7 +20,7 @@ pub use materials::{Material, MaterialId, MaterialLibrary};
 pub use model::{
     BoardOutline, CopperZone, EmbeddedAsset, Footprint, LayerKind, ModelRef, ModelSource, Net,
     NetClassHint, Pad, PadKind, PadShape, PcbProject, Stackup, StackupLayer, TraceArc,
-    TraceSegment, Via,
+    TraceSegment, Via, guess_rail_voltage,
 };
 pub use prefs::{
     AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings,
