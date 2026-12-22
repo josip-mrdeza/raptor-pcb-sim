@@ -254,6 +254,7 @@ impl JobManager {
         compute: Arc<ComputeContext>,
         prefs: AppPreferences,
         probes: Vec<Probe>,
+        cached_grid: Option<Arc<SimGrid>>,
         ctx: egui::Context,
     ) {
         let label = solver.meta().name.to_string();
@@ -262,39 +263,51 @@ impl JobManager {
 
         thread::spawn(move || {
             let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
-            let raster_detail = if compute.is_gpu() {
-                "Rasterizing multi-layer PCB grid (GPU)…"
+            let grid = if let Some(prev) = cached_grid {
+                let _ = tx.send(JobEvent::Progress(JobProgress::new(
+                    &label,
+                    0.04,
+                    "Reusing cached PCB grid (remapping boundaries)…",
+                )));
+                ctx.request_repaint();
+                let mut reused = (*prev).clone();
+                reused.remap_boundaries(&project);
+                Arc::new(reused)
             } else {
-                "Rasterizing multi-layer PCB grid (CPU)…"
-            };
-            let _ = tx.send(JobEvent::Progress(JobProgress::new(
-                &label,
-                0.02,
-                raster_detail,
-            )));
-            ctx.request_repaint();
+                let raster_detail = if compute.is_gpu() {
+                    "Rasterizing multi-layer PCB grid (GPU)…"
+                } else {
+                    "Rasterizing multi-layer PCB grid (CPU)…"
+                };
+                let _ = tx.send(JobEvent::Progress(JobProgress::new(
+                    &label,
+                    0.02,
+                    raster_detail,
+                )));
+                ctx.request_repaint();
 
-            let grid = match SimGrid::build_with_context(
-                Some(&compute),
-                &project,
-                &MaterialLibrary::default_engineering(),
-                prefs.sim_defaults.cell_size_mm,
-                budget,
-                &cancel,
-            ) {
-                Ok(g) => Arc::new(g),
-                Err(sim_engine::SimError::Cancelled) => {
-                    let _ = tx.send(JobEvent::Cancelled { label });
-                    ctx.request_repaint();
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(JobEvent::Failed {
-                        label,
-                        error: e.to_string(),
-                    });
-                    ctx.request_repaint();
-                    return;
+                match SimGrid::build_with_context(
+                    Some(&compute),
+                    &project,
+                    &MaterialLibrary::default_engineering(),
+                    prefs.sim_defaults.cell_size_mm,
+                    budget,
+                    &cancel,
+                ) {
+                    Ok(g) => Arc::new(g),
+                    Err(sim_engine::SimError::Cancelled) => {
+                        let _ = tx.send(JobEvent::Cancelled { label });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(JobEvent::Failed {
+                            label,
+                            error: e.to_string(),
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
                 }
             };
             let _ = tx.send(JobEvent::SimGridReady { grid: grid.clone() });

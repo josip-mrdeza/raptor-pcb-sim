@@ -7,15 +7,28 @@ use crate::theme::{apply_theme, hex_to_color32};
 use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, SourceMarker, ViewportGpuState};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
-    AppPreferences, ElementId, ElementMetrics, FieldQuantity, PcbProject, PowerLabelCategory,
-    Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer, classify_power_label, load_preferences,
-    resolve_presets_path, sample_colormap, save_preferences_atomic,
+    AppPreferences, ColormapKind, ElementId, ElementMetrics, FieldQuantity, PcbProject,
+    PowerLabelCategory, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer,
+    classify_power_label, load_preferences, resolve_presets_path, sample_colormap,
+    save_preferences_atomic,
 };
 use pcb_mesh3d::{AssembledScene, AssemblyOptions};
-use sim_engine::{ComputeContext, HotpathReport, SimFrameSnapshot, SimGrid, SolverId};
+use rayon::prelude::*;
+use sim_engine::{ComputeContext, HotpathReport, SimFrameSnapshot, SimGrid, SolverId, VramBudget};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+type HeatmapCacheKey = (u64, FieldQuantity, usize, ColormapKind);
+type HeatmapCacheVal = (Arc<HeatmapOverlay>, (f32, f32));
+
+#[derive(Clone)]
+pub struct CachedSimOutcome {
+    pub grid: Arc<SimGrid>,
+    pub snapshot: SimFrameSnapshot,
+    pub time_series: TimeSeriesBuffer,
+    pub summary: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -46,7 +59,14 @@ pub struct RaptorApp {
     pub scene: Arc<AssembledScene>,
     pub scene_version: u64,
     pub sim_grid: Option<Arc<SimGrid>>,
+    pub cached_sim_grid: Option<(u64, Arc<SimGrid>)>,
+    pub sim_result_cache: HashMap<u64, CachedSimOutcome>,
+    active_sim_geo_key: Option<u64>,
+    active_sim_cache_key: Option<u64>,
     pub last_snapshot: Option<SimFrameSnapshot>,
+    pub snapshot_version: u64,
+    pub heatmap_version_counter: u64,
+    pub heatmap_cache: HashMap<HeatmapCacheKey, HeatmapCacheVal>,
     pub heatmap: Option<Arc<HeatmapOverlay>>,
     pub heatmap_range: Option<(f32, f32)>,
     pub heatmap_layer_idx: usize,
@@ -114,7 +134,14 @@ impl RaptorApp {
             scene: Arc::new(AssembledScene::default()),
             scene_version: 0,
             sim_grid: None,
+            cached_sim_grid: None,
+            sim_result_cache: HashMap::new(),
+            active_sim_geo_key: None,
+            active_sim_cache_key: None,
             last_snapshot: None,
+            snapshot_version: 0,
+            heatmap_version_counter: 0,
+            heatmap_cache: HashMap::new(),
             heatmap: None,
             heatmap_range: None,
             heatmap_layer_idx: 0,
@@ -168,18 +195,24 @@ impl RaptorApp {
         }
     }
 
+    pub fn open_pcb_path(&mut self, pcb_path: PathBuf, ctx: &egui::Context) {
+        let companion = pcb_path.with_extension("kicad_sch");
+        let sch = if companion.is_file() {
+            Some(companion)
+        } else {
+            None
+        };
+        self.prefs.record_recent_pcb(&pcb_path);
+        let _ = save_preferences_atomic(&self.presets_path, &self.prefs);
+        self.load_pcb_paths(pcb_path, sch, ctx);
+    }
+
     pub fn dialog_open_pcb(&mut self, ctx: &egui::Context) {
         if let Some(pcb_path) = rfd::FileDialog::new()
             .add_filter("KiCad PCB", &["kicad_pcb"])
             .pick_file()
         {
-            let companion = pcb_path.with_extension("kicad_sch");
-            let sch = if companion.is_file() {
-                Some(companion)
-            } else {
-                None
-            };
-            self.load_pcb_paths(pcb_path, sch, ctx);
+            self.open_pcb_path(pcb_path, ctx);
         }
     }
 
@@ -238,6 +271,43 @@ impl RaptorApp {
         let Some(proj) = self.project.clone() else {
             return;
         };
+        let budget =
+            VramBudget::from_capabilities(&self.compute.capabilities, self.prefs.vram_budget_pct);
+        let geo_key = SimGrid::geometry_fingerprint(
+            &proj,
+            self.prefs.sim_defaults.cell_size_mm,
+            budget.budget_bytes,
+        );
+        let sim_key = compute_sim_input_fingerprint(
+            geo_key,
+            &proj,
+            self.active_solver,
+            &self.prefs,
+            &self.probes,
+        );
+
+        // Exact-input simulation cache hit: restore immediately without re-running the solver.
+        if let Some(cached) = self.sim_result_cache.get(&sim_key).cloned() {
+            self.sim_grid = Some(Arc::clone(&cached.grid));
+            self.time_series = cached.time_series;
+            self.element_metrics = cached.snapshot.element_metrics.clone();
+            self.hotpaths = cached.snapshot.hotpaths.clone();
+            self.last_snapshot = Some(cached.snapshot);
+            self.snapshot_version = self.snapshot_version.wrapping_add(1);
+            self.heatmap_cache.clear();
+            self.refresh_heatmap_texture();
+            self.status_msg = format!("{} (cached)", cached.summary);
+            return;
+        }
+
+        let cached_grid = self
+            .cached_sim_grid
+            .as_ref()
+            .filter(|(k, _)| *k == geo_key)
+            .map(|(_, g)| Arc::clone(g));
+
+        self.active_sim_geo_key = Some(geo_key);
+        self.active_sim_cache_key = Some(sim_key);
         self.time_series.clear();
         self.hotpaths.clear();
         self.status_msg = format!("Running {}…", self.active_solver.meta().name);
@@ -247,6 +317,7 @@ impl RaptorApp {
             self.compute.clone(),
             self.prefs.clone(),
             self.probes.clone(),
+            cached_grid,
             ctx.clone(),
         );
     }
@@ -333,6 +404,14 @@ impl RaptorApp {
         let layer = self
             .heatmap_layer_idx
             .min(grid.num_layers.saturating_sub(1));
+        let colormap = self.prefs.visual_settings.colormap;
+        let cache_key = (self.snapshot_version, self.active_field, layer, colormap);
+        if let Some((cached_hm, cached_range)) = self.heatmap_cache.get(&cache_key) {
+            self.heatmap = Some(Arc::clone(cached_hm));
+            self.heatmap_range = Some(*cached_range);
+            return;
+        }
+
         let plane = grid.nx * grid.ny;
         let offset = layer * plane;
 
@@ -344,65 +423,79 @@ impl RaptorApp {
             FieldQuantity::PowerDensityMwMm3 => &snap.power_density_mw_mm3,
         };
         let slice = &values[offset..offset + plane];
+        let mask_slice = &grid.copper_mask[offset..offset + plane];
         let copper_only = self.active_field != FieldQuantity::TemperatureC;
 
-        let mut mn = f32::INFINITY;
-        let mut mx = f32::NEG_INFINITY;
-        for (i, &v) in slice.iter().enumerate() {
-            if copper_only && grid.copper_mask[offset + i] == 0 {
-                continue;
-            }
-            if v.is_finite() {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-        }
+        let (mut mn, mut mx) = slice
+            .par_iter()
+            .enumerate()
+            .fold(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |(lmn, lmx), (i, &v)| {
+                    if copper_only && mask_slice[i] == 0 {
+                        return (lmn, lmx);
+                    }
+                    if v.is_finite() {
+                        (lmn.min(v), lmx.max(v))
+                    } else {
+                        (lmn, lmx)
+                    }
+                },
+            )
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)),
+            );
         if !mn.is_finite() || mx <= mn {
             mn = 0.0;
             mx = 1.0;
         }
         let inv_span = 1.0 / (mx - mn).max(1e-6);
 
+        let nx = grid.nx;
+        let ny = grid.ny;
         let mut rgba = vec![0u8; plane * 4];
-        for y in 0..grid.ny {
-            for x in 0..grid.nx {
-                let i = y * grid.nx + x;
-                let dst = i * 4;
-                if copper_only && grid.copper_mask[offset + i] == 0 {
-                    rgba[dst + 3] = 0;
+        rgba.par_chunks_mut(nx * 4).enumerate().for_each(|(y, row)| {
+            let row_base = y * nx;
+            for x in 0..nx {
+                let i = row_base + x;
+                let dst = x * 4;
+                if copper_only && mask_slice[i] == 0 {
+                    row[dst + 3] = 0;
                     continue;
                 }
                 let t = ((slice[i] - mn) * inv_span).clamp(0.0, 1.0);
-                let col = sample_colormap(self.prefs.visual_settings.colormap, t);
-                rgba[dst..dst + 4].copy_from_slice(&col);
+                let col = sample_colormap(colormap, t);
+                row[dst..dst + 4].copy_from_slice(&col);
             }
-        }
+        });
 
-        // 1-pass RGB dilation into adjacent transparent pixels prevents dark fringes on linear filtering.
+        // 1-pass parallel RGB dilation into adjacent transparent pixels prevents dark fringes on linear filtering.
         if copper_only {
             let src = rgba.clone();
-            for y in 0..grid.ny {
-                for x in 0..grid.nx {
-                    let i = y * grid.nx + x;
-                    let dst = i * 4;
-                    if src[dst + 3] > 0 {
+            rgba.par_chunks_mut(nx * 4).enumerate().for_each(|(y, row)| {
+                let y_i = y as isize;
+                for x in 0..nx {
+                    let dst = x * 4;
+                    let src_i = (y * nx + x) * 4;
+                    if src[src_i + 3] > 0 {
                         continue;
                     }
                     let mut sum = [0u32; 3];
                     let mut cnt = 0u32;
                     for dy in -1isize..=1 {
+                        let ny_i = y_i + dy;
+                        if ny_i < 0 || ny_i >= ny as isize {
+                            continue;
+                        }
+                        let nrow = ny_i as usize * nx;
                         for dx in -1isize..=1 {
                             if dx == 0 && dy == 0 {
                                 continue;
                             }
                             let nx_i = x as isize + dx;
-                            let ny_i = y as isize + dy;
-                            if nx_i >= 0
-                                && ny_i >= 0
-                                && nx_i < grid.nx as isize
-                                && ny_i < grid.ny as isize
-                            {
-                                let ni = (ny_i as usize * grid.nx + nx_i as usize) * 4;
+                            if nx_i >= 0 && nx_i < nx as isize {
+                                let ni = (nrow + nx_i as usize) * 4;
                                 if src[ni + 3] > 0 {
                                     sum[0] += src[ni] as u32;
                                     sum[1] += src[ni + 1] as u32;
@@ -413,18 +506,18 @@ impl RaptorApp {
                         }
                     }
                     if let Some(r) = sum[0].checked_div(cnt) {
-                        rgba[dst] = r as u8;
-                        rgba[dst + 1] = (sum[1] / cnt) as u8;
-                        rgba[dst + 2] = (sum[2] / cnt) as u8;
+                        row[dst] = r as u8;
+                        row[dst + 1] = (sum[1] / cnt) as u8;
+                        row[dst + 2] = (sum[2] / cnt) as u8;
                     }
                 }
-            }
+            });
         }
 
         let min_xy = grid.origin_mm;
         let max_xy = [
-            grid.origin_mm[0] + grid.nx as f32 * grid.cell_size_mm,
-            grid.origin_mm[1] + grid.ny as f32 * grid.cell_size_mm,
+            grid.origin_mm[0] + nx as f32 * grid.cell_size_mm,
+            grid.origin_mm[1] + ny as f32 * grid.cell_size_mm,
         ];
         let board_t = self.scene.board_thickness_mm.max(0.4);
         let z_mm = if layer == 0 {
@@ -434,15 +527,22 @@ impl RaptorApp {
         } else {
             grid.layer_z_mm[layer] + 0.024
         };
-        self.heatmap = Some(Arc::new(HeatmapOverlay {
-            width: grid.nx as u32,
-            height: grid.ny as u32,
+        self.heatmap_version_counter = self.heatmap_version_counter.wrapping_add(1).max(1);
+        let overlay = Arc::new(HeatmapOverlay {
+            version: self.heatmap_version_counter,
+            width: nx as u32,
+            height: ny as u32,
             rgba,
             min_xy,
             max_xy,
             z_mm,
             alpha: 0.88,
-        }));
+        });
+        if self.heatmap_cache.len() >= 24 {
+            self.heatmap_cache.clear();
+        }
+        self.heatmap_cache.insert(cache_key, (Arc::clone(&overlay), (mn, mx)));
+        self.heatmap = Some(overlay);
         self.heatmap_range = Some((mn, mx));
     }
 
@@ -464,7 +564,12 @@ impl RaptorApp {
                     self.scene = scene;
                     self.scene_version += 1;
                     self.sim_grid = None;
+                    self.cached_sim_grid = None;
+                    self.active_sim_geo_key = None;
+                    self.active_sim_cache_key = None;
                     self.last_snapshot = None;
+                    self.snapshot_version = self.snapshot_version.wrapping_add(1);
+                    self.heatmap_cache.clear();
                     self.heatmap = None;
                     self.heatmap_range = None;
                     self.hotpaths.clear();
@@ -485,6 +590,9 @@ impl RaptorApp {
                     self.status_msg = "Rebuilt 3D PCB assembly.".into();
                 }
                 JobEvent::SimGridReady { grid } => {
+                    if let Some(geo_key) = self.active_sim_geo_key {
+                        self.cached_sim_grid = Some((geo_key, Arc::clone(&grid)));
+                    }
                     self.sim_grid = Some(grid);
                 }
                 JobEvent::SimFrame(snap) => {
@@ -502,11 +610,31 @@ impl RaptorApp {
                         snap.progress.stage, snap.sim_time_s, snap.temp_max_c, snap.max_drop_mv
                     );
                     if snap.heatmap_dirty || self.last_snapshot.is_none() {
+                        self.snapshot_version = self.snapshot_version.wrapping_add(1);
+                        self.heatmap_cache.clear();
                         need_heatmap_refresh = true;
                     }
                     self.last_snapshot = Some(*snap);
                 }
                 JobEvent::SimFinished { summary } => {
+                    if let (Some(sim_key), Some(grid), Some(snap)) = (
+                        self.active_sim_cache_key.take(),
+                        self.sim_grid.as_ref(),
+                        self.last_snapshot.as_ref(),
+                    ) {
+                        if self.sim_result_cache.len() >= 8 {
+                            self.sim_result_cache.clear();
+                        }
+                        self.sim_result_cache.insert(
+                            sim_key,
+                            CachedSimOutcome {
+                                grid: Arc::clone(grid),
+                                snapshot: snap.clone(),
+                                time_series: self.time_series.clone(),
+                                summary: summary.clone(),
+                            },
+                        );
+                    }
                     self.status_msg = summary;
                 }
                 JobEvent::Cancelled { label } => {
@@ -1310,6 +1438,68 @@ impl RaptorApp {
                     });
             });
     }
+}
+
+fn compute_sim_input_fingerprint(
+    geo_key: u64,
+    project: &PcbProject,
+    solver: SolverId,
+    prefs: &AppPreferences,
+    probes: &[Probe],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    geo_key.hash(&mut h);
+    (solver as u8).hash(&mut h);
+    prefs.sim_defaults.cell_size_mm.to_bits().hash(&mut h);
+    prefs.sim_defaults.max_ir_iterations.hash(&mut h);
+    prefs.sim_defaults.ir_convergence_tol.to_bits().hash(&mut h);
+    prefs.sim_defaults.sor_omega.to_bits().hash(&mut h);
+    prefs.sim_defaults.thermal_duration_s.to_bits().hash(&mut h);
+    prefs.sim_defaults.thermal_ambient_c.to_bits().hash(&mut h);
+    prefs.sim_defaults.thermal_h_top.to_bits().hash(&mut h);
+    prefs.sim_defaults.thermal_h_bottom.to_bits().hash(&mut h);
+    prefs
+        .sim_defaults
+        .enable_electro_thermal_coupling
+        .hash(&mut h);
+    prefs.sim_defaults.coupling_interval_s.to_bits().hash(&mut h);
+    prefs.sim_defaults.sample_interval_s.to_bits().hash(&mut h);
+
+    for vs in &project.boundary_conditions.voltage_sources {
+        vs.enabled.hash(&mut h);
+        vs.net_id.hash(&mut h);
+        vs.pad_id.hash(&mut h);
+        vs.voltage_v.to_bits().hash(&mut h);
+        vs.series_resistance_ohm.to_bits().hash(&mut h);
+    }
+    for ld in &project.boundary_conditions.current_loads {
+        ld.enabled.hash(&mut h);
+        ld.net_id.hash(&mut h);
+        ld.pad_id.hash(&mut h);
+        ld.return_pad_id.hash(&mut h);
+        ld.is_source.hash(&mut h);
+        ld.current_a.to_bits().hash(&mut h);
+        ld.waveform.label().hash(&mut h);
+    }
+    for fp in &project.footprints {
+        if fp.power_dissipation_w > 1e-6 || fp.dnp {
+            fp.id.hash(&mut h);
+            fp.dnp.hash(&mut h);
+            fp.power_dissipation_w.to_bits().hash(&mut h);
+        }
+    }
+    for p in probes {
+        p.id.hash(&mut h);
+        p.enabled.hash(&mut h);
+        p.position_mm[0].to_bits().hash(&mut h);
+        p.position_mm[1].to_bits().hash(&mut h);
+        p.position_mm[2].to_bits().hash(&mut h);
+        p.radius_mm.to_bits().hash(&mut h);
+        p.scope.label().hash(&mut h);
+        p.aggregation.label().hash(&mut h);
+    }
+    h.finish()
 }
 
 fn format_current_a(amps: f32) -> String {
