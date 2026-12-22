@@ -157,6 +157,45 @@ impl BoundaryConditions {
                 .is_some_and(|f| f.is_connector())
         };
 
+        let is_power_input_connector = |footprint_id: u32| -> bool {
+            project
+                .footprints
+                .iter()
+                .find(|f| f.id == footprint_id)
+                .is_some_and(|f| {
+                    if !f.is_connector() {
+                        return false;
+                    }
+                    let val = f.value.to_ascii_uppercase();
+                    val.contains("DC_IN")
+                        || val.contains("VIN")
+                        || val.contains("PWR_IN")
+                        || val.contains("SUPPLY")
+                        || val.contains("INPUT")
+                })
+        };
+
+        let pad_area_mm2 = |p: &Pad| -> f32 { p.size_mm[0] * p.size_mm[1] };
+
+        let is_power_stage_pad = |p: &Pad| -> bool {
+            let area = pad_area_mm2(p);
+            if area >= 1.8 {
+                return true;
+            }
+            project
+                .footprints
+                .iter()
+                .find(|f| f.id == p.footprint_id)
+                .is_some_and(|f| {
+                    let r = f.reference.to_ascii_uppercase();
+                    f.is_connector()
+                        || r.starts_with('Q')
+                        || r.starts_with('L')
+                        || r.starts_with('F')
+                        || r.starts_with('U')
+                })
+        };
+
         let is_output_connector = |footprint_id: u32| -> bool {
             project
                 .footprints
@@ -167,8 +206,86 @@ impl BoundaryConditions {
                         return false;
                     }
                     let val = f.value.to_ascii_uppercase();
-                    val.contains("OUT") || val.contains("LOAD")
+                    val.contains("OUT")
+                        || val.contains("LOAD")
+                        || val.contains("BATT")
+                        || val.contains("PACK")
                 })
+        };
+
+        // Precompute context-aware rail voltages from sibling nets (e.g. +VIN_30V -> +VIN_PROT/+VIN_FUSED,
+        // and multi-cell BMS nets CELL1..CELLn + +BATT -> (n+1) * 4.2 V for +BATT/+BUCK_OUT/+BUCK_SENSED).
+        let explicit_vin_v: Option<f32> = project.nets.iter().find_map(|n| {
+            let base = n.name.trim().to_ascii_uppercase();
+            let base = base.rsplit('/').next().unwrap_or(&base);
+            if base.contains("VIN") {
+                guess_rail_voltage(&n.name)
+            } else {
+                None
+            }
+        });
+        let max_cell_index: u32 = project
+            .nets
+            .iter()
+            .filter_map(|n| {
+                let base = n.name.trim().to_ascii_uppercase();
+                let base = base.rsplit('/').next().unwrap_or(&base);
+                base.strip_prefix("CELL").and_then(|s| s.parse::<u32>().ok())
+            })
+            .max()
+            .unwrap_or(0);
+        let inferred_batt_v: Option<f32> = if max_cell_index >= 1 {
+            // CELL1..CELL3 + +BATT = 4S Li-Ion (4 * 4.2 V = 16.8 V full charge).
+            Some((max_cell_index + 1) as f32 * 4.2)
+        } else {
+            None
+        };
+
+        let infer_rail_voltage = |net_name: &str| -> f32 {
+            if let Some(v) = guess_rail_voltage(net_name) {
+                return v;
+            }
+            let up = net_name.trim().to_ascii_uppercase();
+            let base = up.rsplit('/').next().unwrap_or(&up);
+            if base.contains("VIN")
+                && let Some(v) = explicit_vin_v
+            {
+                return v;
+            }
+            if (base.contains("BATT") || base.contains("BAT") || base.contains("BUCK"))
+                && let Some(v) = inferred_batt_v
+            {
+                return v;
+            }
+            5.0
+        };
+
+        // Estimate realistic default load current from rail copper capacity (zones / trace widths)
+        // and rail role so narrow 0.25 mm logic/driver rails (+3V3, +12V_DRV) aren't overloaded.
+        let infer_rail_load_a = |net_id: u32, net_name: &str, v_rail: f32| -> f32 {
+            let up = net_name.trim().to_ascii_uppercase();
+            let base = up.rsplit('/').next().unwrap_or(&up);
+            if base.contains("DRV") || base.contains("REF") || base.contains("BIAS") {
+                return 0.1;
+            }
+            let has_power_zone = project
+                .zones
+                .iter()
+                .any(|z| !z.is_keepout && z.net_id == net_id && !z.filled_polygons.is_empty());
+            let max_trace_w = project
+                .segments
+                .iter()
+                .filter(|s| s.net_id == net_id)
+                .map(|s| s.width_mm)
+                .fold(0.0f32, f32::max);
+            if base.contains("3V3") || base.contains("3.3V") || base.contains("1V8") {
+                return if max_trace_w >= 0.8 { 1.5 } else { 0.25 };
+            }
+            if has_power_zone || max_trace_w >= 1.0 {
+                if v_rail.abs() >= 12.0 { 2.0 } else { 3.5 }
+            } else {
+                0.5
+            }
         };
 
         let find_return_gnd_pad = |footprint_id: u32, exclude_pad_id: u32| -> Option<u32> {
@@ -206,10 +323,24 @@ impl BoundaryConditions {
                     } else {
                         &routed
                     };
-                    // Prefer a routed connector GND pin as the 0.0 V return anchor.
+                    // Prefer a routed power-input connector GND pin (or largest connector GND pad) as the 0.0 V return anchor.
                     let anchor_pad = pool
                         .iter()
-                        .find(|p| is_conn_pad(p.footprint_id))
+                        .filter(|p| is_power_input_connector(p.footprint_id))
+                        .max_by(|a, b| {
+                            pad_area_mm2(a)
+                                .partial_cmp(&pad_area_mm2(b))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .or_else(|| {
+                            pool.iter()
+                                .filter(|p| is_conn_pad(p.footprint_id))
+                                .max_by(|a, b| {
+                                    pad_area_mm2(a)
+                                        .partial_cmp(&pad_area_mm2(b))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                        })
                         .or_else(|| pool.first())
                         .copied();
                     voltage_sources.push(VoltageSource {
@@ -223,7 +354,7 @@ impl BoundaryConditions {
                     });
                 }
                 NetClassHint::Power => {
-                    let guessed_v = guess_rail_voltage(&net.name).unwrap_or(5.0);
+                    let guessed_v = infer_rail_voltage(&net.name);
                     let all_net_pads: Vec<_> = project
                         .pads
                         .iter()
@@ -240,46 +371,91 @@ impl BoundaryConditions {
                         &routed
                     };
 
-                    let output_conn_pad = pool
+                    // On power rails, prefer power-stage pads (connectors, MOSFETs, inductors, fuses,
+                    // ICs, shunts >= 1.8 mm²) over tiny 0402/0603 bias/sense passives so multi-amp loads
+                    // aren't routed through 0.25 mm signal taps.
+                    let power_pool: Vec<_> = pool
                         .iter()
-                        .find(|p| is_output_connector(p.footprint_id))
+                        .copied()
+                        .filter(|p| is_power_stage_pad(p))
+                        .collect();
+                    let active_pool: &[&Pad] = if power_pool.len() >= 2 {
+                        &power_pool
+                    } else {
+                        pool
+                    };
+
+                    let output_conn_pad = active_pool
+                        .iter()
+                        .filter(|p| is_output_connector(p.footprint_id))
+                        .max_by(|a, b| {
+                            pad_area_mm2(a)
+                                .partial_cmp(&pad_area_mm2(b))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                         .copied();
                     let has_other_non_conn = output_conn_pad.is_some_and(|op| {
-                        pool.iter()
+                        active_pool
+                            .iter()
                             .any(|p| p.id != op.id && !is_conn_pad(p.footprint_id))
                     });
 
                     let (source_pad, load_pad) = if let Some(out_pad) = output_conn_pad
                         && has_other_non_conn
                     {
-                        // Output/load connector draws current from the farthest routed regulator/stage pad.
-                        let src = pool
+                        // Output/load connector draws current from the farthest routed power-stage pad.
+                        let src = active_pool
                             .iter()
                             .filter(|p| p.id != out_pad.id && !is_conn_pad(p.footprint_id))
                             .max_by(|a, b| {
+                                let aa = pad_area_mm2(a);
+                                let ab = pad_area_mm2(b);
                                 let da = dist2(a.pos_mm, out_pad.pos_mm);
                                 let db = dist2(b.pos_mm, out_pad.pos_mm);
-                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                (aa >= 1.8)
+                                    .cmp(&(ab >= 1.8))
+                                    .then_with(|| {
+                                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                    })
                             })
                             .copied();
                         (src, Some(out_pad))
                     } else {
-                        let src = pool
+                        let src = active_pool
                             .iter()
-                            .find(|p| is_conn_pad(p.footprint_id))
-                            .or_else(|| pool.first())
+                            .filter(|p| is_conn_pad(p.footprint_id))
+                            .max_by(|a, b| {
+                                pad_area_mm2(a)
+                                    .partial_cmp(&pad_area_mm2(b))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .or_else(|| {
+                                active_pool.iter().max_by(|a, b| {
+                                    pad_area_mm2(a)
+                                        .partial_cmp(&pad_area_mm2(b))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                            })
                             .copied();
                         let far = src.and_then(|src_pad| {
-                            pool.iter()
-                                .filter(|p| p.id != src_pad.id)
+                            active_pool
+                                .iter()
+                                .filter(|p| {
+                                    p.id != src_pad.id && p.footprint_id != src_pad.footprint_id
+                                })
                                 .max_by(|a, b| {
                                     let ca = is_conn_pad(a.footprint_id) as u8;
                                     let cb = is_conn_pad(b.footprint_id) as u8;
+                                    let pa = (pad_area_mm2(a) >= 1.8) as u8;
+                                    let pb = (pad_area_mm2(b) >= 1.8) as u8;
                                     let da = dist2(a.pos_mm, src_pad.pos_mm);
                                     let db = dist2(b.pos_mm, src_pad.pos_mm);
-                                    ca.cmp(&cb).then_with(|| {
+                                    ca.cmp(&cb).then_with(|| pa.cmp(&pb)).then_with(|| {
                                         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                                     })
+                                })
+                                .or_else(|| {
+                                    active_pool.iter().find(|p| p.id != src_pad.id)
                                 })
                                 .copied()
                         });
@@ -305,7 +481,7 @@ impl BoundaryConditions {
                             pad_id: Some(ld_pad.id),
                             return_pad_id,
                             is_source: false,
-                            current_a: if guessed_v.abs() >= 12.0 { 2.0 } else { 3.5 },
+                            current_a: infer_rail_load_a(net.id, &net.name, guessed_v),
                             waveform: LoadWaveform::Constant,
                             enabled: true,
                         });

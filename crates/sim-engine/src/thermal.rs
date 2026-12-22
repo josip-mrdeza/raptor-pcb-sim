@@ -320,7 +320,7 @@ pub fn solve_coupled_thermal(
         {
             let mut ir_cfg = config.ir_config.clone();
             ir_cfg.load_factor = config.load_waveform.factor_at(t_cur as f32);
-            ir_cfg.max_iterations = ir_cfg.max_iterations.min(2000);
+            ir_cfg.max_iterations = ir_cfg.max_iterations.min(4000);
             let prev_v = last_ir.as_ref().map(|r| r.voltage_v.as_slice());
             let ir = solve_ir_drop(ctx, grid, &ir_cfg, Some(&temp), prev_v, cancel)?;
             power_w = build_total_power(grid, Some(&ir));

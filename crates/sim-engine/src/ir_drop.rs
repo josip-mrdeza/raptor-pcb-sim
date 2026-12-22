@@ -19,7 +19,7 @@ pub struct IrDropConfig {
 impl Default for IrDropConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 4000,
+            max_iterations: 6000,
             convergence_tol: 1e-4,
             omega: 1.82,
             load_factor: 1.0,
@@ -208,6 +208,9 @@ pub fn solve_ir_drop(
         }
         while let Some(idx) = queue.pop_front() {
             let my_net = grid.net_id[idx];
+            if my_net == 0 {
+                continue;
+            }
             let rem = idx % plane;
             let y = rem / nx;
             let x = rem % nx;
@@ -345,6 +348,9 @@ fn solve_ir_drop_cpu(
                             continue;
                         }
                         let my_net = grid.net_id[idx];
+                        if my_net == 0 {
+                            continue;
+                        }
                         let mut sum_gv = injection_a[idx] * load_factor;
                         let mut sum_g = 0.0f32;
 
@@ -666,6 +672,9 @@ fn postprocess_ir_drop(
                     continue;
                 }
                 let my_net = grid.net_id[idx];
+                if my_net == 0 {
+                    continue;
+                }
                 let v_c = voltage[idx];
                 if let Some(&v_src) = net_src_v.get(&my_net) {
                     let drop = (v_src - v_c).abs() * 1000.0;

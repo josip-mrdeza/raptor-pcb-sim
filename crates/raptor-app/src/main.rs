@@ -21,7 +21,19 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    if std::env::args().any(|a| a == "--smoke-test") {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--smoke-pcb") {
+        let Some(pcb_arg) = args.get(pos + 1) else {
+            eprintln!("Usage: raptor-app --smoke-pcb <path-to-.kicad_pcb>");
+            std::process::exit(1);
+        };
+        if let Err(err) = run_smoke_pcb(std::path::Path::new(pcb_arg)) {
+            eprintln!("SMOKE PCB FAILED: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--smoke-test") {
         if let Err(err) = run_smoke_test() {
             eprintln!("SMOKE TEST FAILED: {err}");
             std::process::exit(1);
@@ -147,5 +159,208 @@ fn run_smoke_test() -> Result<(), String> {
         return Err("color schema hex roundtrip mismatch".into());
     }
     println!("[smoke] JSON color schema & preset roundtrip ok");
+    Ok(())
+}
+
+/// Headless diagnostic run against any user `.kicad_pcb` (with optional sibling `.kicad_sch`),
+/// reporting stackup order, parsed nets, connectors, boundary conditions, and per-net electro-thermal telemetry.
+fn run_smoke_pcb(pcb_path: &std::path::Path) -> Result<(), String> {
+    let cancel = CancellationToken::new();
+    let compute = ComputeContext::init(pcb_core::ComputeBackendPref::AutoGpuThenCpu);
+    println!(
+        "[pcb-diag] compute: {} ({})",
+        compute.short_badge(),
+        compute.capabilities.backend_api
+    );
+
+    let mut project = kicad_io::parse_kicad_pcb_file(pcb_path, &cancel)
+        .map_err(|e| format!("PCB parse failed: {e}"))?;
+    let sibling_sch = pcb_path.with_extension("kicad_sch");
+    if sibling_sch.exists()
+        && let Ok(sch) = kicad_io::parse_kicad_sch_file(&sibling_sch, &cancel)
+    {
+        let merged = kicad_io::merge_schematic_into_pcb(&sch, &mut project);
+        println!("[pcb-diag] merged {merged} schematic symbols from {}", sibling_sch.display());
+    }
+
+    let cu_layers: Vec<String> = project
+        .stackup
+        .copper_layers()
+        .iter()
+        .map(|l| format!("{} (z={:.3}..{:.3} mm)", l.name, l.z_bottom_mm, l.z_top_mm))
+        .collect();
+    println!("[pcb-diag] kicad_version={} stackup: {}", project.kicad_version, cu_layers.join(" | "));
+    let rail_count = project
+        .nets
+        .iter()
+        .filter(|n| n.hint != pcb_core::NetClassHint::Signal)
+        .count();
+    println!(
+        "[pcb-diag] nets={} (rails={}), footprints={}, pads={}, segments={}, vias={}, zones={}",
+        project.nets.len().saturating_sub(1),
+        rail_count,
+        project.footprints.len(),
+        project.pads.len(),
+        project.segments.len(),
+        project.vias.len(),
+        project.zones.len()
+    );
+
+    println!("[pcb-diag] connectors:");
+    for fp in project.footprints.iter().filter(|f| f.is_connector()) {
+        let pins: Vec<String> = project
+            .pads
+            .iter()
+            .filter(|p| p.footprint_id == fp.id)
+            .map(|p| {
+                let nname = project.net_name(p.net_id);
+                format!("P{}:{}", p.number, if nname.is_empty() { "NC" } else { nname })
+            })
+            .collect();
+        println!("  {} ({}): {}", fp.reference, fp.value, pins.join(", "));
+    }
+
+    println!("[pcb-diag] auto-inferred voltage sources:");
+    for vs in &project.boundary_conditions.voltage_sources {
+        let pad_lbl = vs
+            .pad_id
+            .and_then(|pid| project.pads.iter().find(|p| p.id == pid))
+            .map(|p| {
+                let r = project
+                    .footprints
+                    .iter()
+                    .find(|f| f.id == p.footprint_id)
+                    .map(|f| f.reference.as_str())
+                    .unwrap_or("?");
+                format!("{r}.{}", p.number)
+            })
+            .unwrap_or_else(|| "net".into());
+        println!(
+            "  V: {} | net={} (#{}) | pad={} | {:.2} V",
+            vs.name,
+            project.net_name(vs.net_id),
+            vs.net_id,
+            pad_lbl,
+            vs.voltage_v
+        );
+    }
+    println!("[pcb-diag] auto-inferred current loads:");
+    for ld in &project.boundary_conditions.current_loads {
+        let pad_lbl = ld
+            .pad_id
+            .and_then(|pid| project.pads.iter().find(|p| p.id == pid))
+            .map(|p| {
+                let r = project
+                    .footprints
+                    .iter()
+                    .find(|f| f.id == p.footprint_id)
+                    .map(|f| f.reference.as_str())
+                    .unwrap_or("?");
+                format!("{r}.{}", p.number)
+            })
+            .unwrap_or_else(|| "net".into());
+        let ret_lbl = ld
+            .return_pad_id
+            .and_then(|pid| project.pads.iter().find(|p| p.id == pid))
+            .map(|p| {
+                let r = project
+                    .footprints
+                    .iter()
+                    .find(|f| f.id == p.footprint_id)
+                    .map(|f| f.reference.as_str())
+                    .unwrap_or("?");
+                format!("{r}.{}", p.number)
+            })
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "  I: {} | net={} (#{}) | pad={} -> ret={} | {:.2} A",
+            ld.name,
+            project.net_name(ld.net_id),
+            ld.net_id,
+            pad_lbl,
+            ret_lbl,
+            ld.current_a
+        );
+    }
+
+    let prefs = AppPreferences::default();
+    let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        prefs.sim_defaults.cell_size_mm,
+        budget,
+        &cancel,
+    )
+    .map_err(|e| format!("grid build failed: {e}"))?;
+    for w in &grid.warnings {
+        println!("[pcb-diag] WARNING: {w}");
+    }
+    println!(
+        "[pcb-diag] grid: {}×{}×{} ({:.2} mm), via_links={}",
+        grid.nx,
+        grid.ny,
+        grid.num_layers,
+        grid.cell_size_mm,
+        grid.via_links.len()
+    );
+
+    let cfg = ThermalConfig {
+        env: pcb_core::ThermalEnvironment {
+            duration_s: 30.0,
+            enable_electro_thermal_coupling: true,
+            coupling_interval_s: 5.0,
+            ..Default::default()
+        },
+        sample_interval_s: 5.0,
+        ..Default::default()
+    };
+    let res = solve_coupled_thermal(&compute, &grid, &cfg, &[], None, &cancel)
+        .map_err(|e| format!("coupled solve failed: {e}"))?;
+    let ir = res.last_ir.as_ref().ok_or("missing IR result")?;
+    println!(
+        "[pcb-diag] coupled solve (gpu={}, iters={}, residual={:.2e}): T={:.2}..{:.2} °C | max_drop={:.2} mV | max_J={:.2} A/mm² | total_joule={:.3} W",
+        res.used_gpu,
+        ir.iterations,
+        ir.residual,
+        res.min_temp_c,
+        res.max_temp_c,
+        ir.max_drop_mv,
+        ir.max_j_a_mm2,
+        ir.total_joule_power_w
+    );
+
+    // Per-rail summary
+    println!("[pcb-diag] per-rail telemetry:");
+    for net in project
+        .nets
+        .iter()
+        .filter(|n| n.hint != pcb_core::NetClassHint::Signal)
+    {
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        let mut dmax = 0.0f32;
+        let mut jmax = 0.0f32;
+        let mut tmax = f32::NEG_INFINITY;
+        let mut p_mw = 0.0f32;
+        let mut cells = 0usize;
+        for i in 0..grid.cell_count() {
+            if grid.copper_mask[i] != 0 && grid.net_id[i] == net.id {
+                cells += 1;
+                vmin = vmin.min(ir.voltage_v[i]);
+                vmax = vmax.max(ir.voltage_v[i]);
+                dmax = dmax.max(ir.voltage_drop_mv[i]);
+                jmax = jmax.max(ir.current_density_a_mm2[i]);
+                tmax = tmax.max(res.final_temp_c[i]);
+                p_mw += ir.joule_power_w[i] * 1000.0;
+            }
+        }
+        if cells > 0 {
+            println!(
+                "  {:<16} | V={:6.3}..{:6.3} V | drop={:7.2} mV | max_J={:6.2} A/mm² | P={:7.2} mW | Tmax={:5.2} °C | cells={}",
+                net.name, vmin, vmax, dmax, jmax, p_mw, tmax, cells
+            );
+        }
+    }
     Ok(())
 }

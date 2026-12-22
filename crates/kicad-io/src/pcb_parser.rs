@@ -6,9 +6,136 @@ use pcb_core::{
     ModelRef, ModelSource, Net, Pad, PadKind, PadShape, PcbProject, Stackup, StackupLayer,
     TraceArc, TraceSegment, UiColorSchema, Via,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+
+/// Maps between KiCad 7–9 integer net IDs and KiCad 10 string-only net names `(net "/GND")`.
+#[derive(Default)]
+struct NetTable {
+    by_id: BTreeMap<u32, Net>,
+    by_name: HashMap<String, u32>,
+    next_id: u32,
+}
+
+impl NetTable {
+    fn new() -> Self {
+        Self {
+            by_id: BTreeMap::new(),
+            by_name: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn register_id_name(&mut self, id: u32, name: &str) {
+        if id == 0 {
+            return;
+        }
+        let clean = name.trim();
+        self.next_id = self.next_id.max(id.saturating_add(1));
+        self.by_id
+            .entry(id)
+            .and_modify(|existing| {
+                if existing.name.is_empty() && !clean.is_empty() {
+                    existing.name = clean.to_string();
+                    existing.hint = Net::classify_name(clean);
+                }
+            })
+            .or_insert_with(|| Net {
+                id,
+                name: clean.to_string(),
+                hint: Net::classify_name(clean),
+            });
+        if !clean.is_empty() {
+            self.by_name.entry(clean.to_string()).or_insert(id);
+        }
+    }
+
+    fn intern_name(&mut self, name: &str) -> u32 {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.by_name.get(clean) {
+            return id;
+        }
+        while self.by_id.contains_key(&self.next_id) || self.next_id == 0 {
+            self.next_id = self.next_id.saturating_add(1);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.by_id.insert(
+            id,
+            Net {
+                id,
+                name: clean.to_string(),
+                hint: Net::classify_name(clean),
+            },
+        );
+        self.by_name.insert(clean.to_string(), id);
+        id
+    }
+
+    /// Resolves a `(net ...)` child node supporting:
+    /// - KiCad 7–9 pad: `(net <id:u32> "<name>")`
+    /// - KiCad 7–9 segment/arc/via/zone: `(net <id:u32>)`
+    /// - KiCad 10 (version 2026+): `(net "<name>")` with no integer net IDs
+    fn resolve_child(&mut self, parent: &SExpr, fallback_name: Option<&str>) -> u32 {
+        let Some(net_node) = parent.find_child("net") else {
+            return fallback_name.map(|n| self.intern_name(n)).unwrap_or(0);
+        };
+        let Some(items) = net_node.as_list() else {
+            return 0;
+        };
+        if let Some(id) = items.get(1).and_then(SExpr::as_u32) {
+            let name = items
+                .get(2)
+                .and_then(SExpr::as_text)
+                .or(fallback_name)
+                .unwrap_or("");
+            if id != 0 {
+                self.register_id_name(id, name);
+            }
+            return id;
+        }
+        if let Some(name) = items.get(1).and_then(SExpr::as_text) {
+            return self.intern_name(name);
+        }
+        fallback_name.map(|n| self.intern_name(n)).unwrap_or(0)
+    }
+
+    fn net_name(&self, id: u32) -> &str {
+        self.by_id.get(&id).map(|n| n.name.as_str()).unwrap_or("")
+    }
+
+    fn into_vec(self) -> Vec<Net> {
+        let mut nets = Vec::with_capacity(self.by_id.len() + 1);
+        nets.push(Net {
+            id: 0,
+            name: String::new(),
+            hint: pcb_core::NetClassHint::Signal,
+        });
+        nets.extend(self.by_id.into_values());
+        nets
+    }
+}
+
+/// Physical stackup sort key for KiCad copper layer names:
+/// `F.Cu` first, `In1.Cu..In30.Cu` in numeric order, `B.Cu` last.
+/// Required for KiCad 10 where `B.Cu` has numeric ID `2` < `In1.Cu` (`4`).
+fn copper_layer_physical_order(name: &str, file_order: usize) -> (u8, u32, usize) {
+    if name == "F.Cu" {
+        (0, 0, file_order)
+    } else if name == "B.Cu" {
+        (2, u32::MAX, file_order)
+    } else if let Some(rest) = name.strip_prefix("In").and_then(|s| s.strip_suffix(".Cu"))
+        && let Ok(idx) = rest.parse::<u32>()
+    {
+        (1, idx, file_order)
+    } else {
+        (1, 1000 + file_order as u32, file_order)
+    }
+}
 
 /// Converts KiCad coordinates `(x, y)` (Y-down) into right-handed world mm (Y-up).
 #[inline]
@@ -74,17 +201,17 @@ pub fn parse_kicad_pcb_str(
         .unwrap_or(1.6);
     project.stackup = parse_stackup(&root, board_thickness, &colors);
 
-    // 3. Parse nets.
+    // 3. Parse top-level nets (KiCad 7–9); KiCad 10 interns string-only `(net "/Name")` inline.
+    let mut net_table = NetTable::new();
     for net_node in root.children_with_tag("net") {
         let Some(items) = net_node.as_list() else {
             continue;
         };
-        if let (Some(id), Some(name)) = (items.get(1).and_then(SExpr::as_u32), items.get(2).and_then(SExpr::as_text)) {
-            project.nets.push(Net {
-                id,
-                name: name.to_string(),
-                hint: Net::classify_name(name),
-            });
+        if let (Some(id), Some(name)) = (
+            items.get(1).and_then(SExpr::as_u32),
+            items.get(2).and_then(SExpr::as_text),
+        ) {
+            net_table.register_id_name(id, name);
         }
     }
 
@@ -99,20 +226,9 @@ pub fn parse_kicad_pcb_str(
             cancel.check()?;
         }
         let fp_id = fp_idx as u32 + 1;
-        let (fp, pads) = parse_footprint(fp_node, fp_id, &mut next_pad_id);
+        let (fp, pads) = parse_footprint(fp_node, fp_id, &mut next_pad_id, &mut net_table);
         project.footprints.push(fp);
         project.pads.extend(pads);
-    }
-
-    // Ensure every pad net exists in project.nets (handles files where nets are only inline on pads).
-    for pad in &project.pads {
-        if pad.net_id != 0 && !project.nets.iter().any(|n| n.id == pad.net_id) {
-            project.nets.push(Net {
-                id: pad.net_id,
-                name: format!("Net-{}", pad.net_id),
-                hint: Net::classify_name(""),
-            });
-        }
     }
 
     // 6. Parse trace segments.
@@ -127,10 +243,7 @@ pub fn parse_kicad_pcb_str(
                 .child_arg_text("layer")
                 .unwrap_or("F.Cu")
                 .to_string();
-            let net_id = seg_node
-                .child_arg_text("net")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let net_id = net_table.resolve_child(seg_node, None);
             let uuid = seg_node.child_arg_text("uuid").unwrap_or("").to_string();
             project.segments.push(TraceSegment {
                 id: idx as u32 + 1,
@@ -151,6 +264,7 @@ pub fn parse_kicad_pcb_str(
             arc_node.child_xy("mid"),
             arc_node.child_xy("end"),
         ) {
+            let net_id = net_table.resolve_child(arc_node, None);
             project.arcs.push(TraceArc {
                 id: idx as u32 + 1,
                 uuid: arc_node.child_arg_text("uuid").unwrap_or("").to_string(),
@@ -162,10 +276,7 @@ pub fn parse_kicad_pcb_str(
                     .child_arg_text("layer")
                     .unwrap_or("F.Cu")
                     .to_string(),
-                net_id: arc_node
-                    .child_arg_text("net")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0),
+                net_id,
             });
         }
     }
@@ -192,10 +303,7 @@ pub fn parse_kicad_pcb_str(
                     (s, e)
                 })
                 .unwrap_or_else(|| ("F.Cu".to_string(), "B.Cu".to_string()));
-            let net_id = via_node
-                .child_arg_text("net")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let net_id = net_table.resolve_child(via_node, None);
             project.vias.push(Via {
                 id: idx as u32 + 1,
                 uuid: via_node.child_arg_text("uuid").unwrap_or("").to_string(),
@@ -213,18 +321,19 @@ pub fn parse_kicad_pcb_str(
     // 9. Parse copper zones (grouping multi-layer filled_polygons by layer).
     let mut next_zone_id = 1u32;
     for zone_node in root.children_with_tag("zone") {
-        let net_id = zone_node
-            .child_arg_text("net")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let raw_net_name = zone_node
-            .child_arg_text("net_name")
-            .unwrap_or("")
-            .to_string();
-        let net_name = if raw_net_name.is_empty() && net_id != 0 {
-            project.net_name(net_id).to_string()
+        let raw_net_name = zone_node.child_arg_text("net_name").unwrap_or("");
+        let net_id = net_table.resolve_child(
+            zone_node,
+            if raw_net_name.is_empty() {
+                None
+            } else {
+                Some(raw_net_name)
+            },
+        );
+        let net_name = if !raw_net_name.is_empty() {
+            raw_net_name.to_string()
         } else {
-            raw_net_name
+            net_table.net_name(net_id).to_string()
         };
         let default_layer = zone_node
             .child_arg_text("layer")
@@ -286,6 +395,9 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
+    // Finalize interned nets before boundary auto-inference.
+    project.nets = net_table.into_vec();
+
     // Fallback outline if Edge.Cuts was empty.
     if project.outline.outer.is_empty() {
         let (min_xy, max_xy) = project.board_bounds_mm();
@@ -322,7 +434,16 @@ fn parse_stackup(root: &SExpr, total_thickness_mm: f32, colors: &UiColorSchema) 
             }
         }
     }
-    copper_names.sort_by_key(|(id, _)| *id);
+    let mut indexed_copper: Vec<(usize, u32, String)> = copper_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (id, name))| (idx, id, name))
+        .collect();
+    indexed_copper.sort_by_key(|(idx, _, name)| copper_layer_physical_order(name, *idx));
+    let mut copper_names: Vec<(u32, String)> = indexed_copper
+        .into_iter()
+        .map(|(_, id, name)| (id, name))
+        .collect();
 
     let mut stackup = Stackup::default();
     if let Some(setup_stackup) = root
@@ -418,7 +539,12 @@ fn parse_stackup(root: &SExpr, total_thickness_mm: f32, colors: &UiColorSchema) 
     stackup
 }
 
-fn parse_footprint(fp_node: &SExpr, fp_id: u32, next_pad_id: &mut u32) -> (Footprint, Vec<Pad>) {
+fn parse_footprint(
+    fp_node: &SExpr,
+    fp_id: u32,
+    next_pad_id: &mut u32,
+    net_table: &mut NetTable,
+) -> (Footprint, Vec<Pad>) {
     let library_id = fp_node.first_arg_text().unwrap_or("Unknown").to_string();
     let layer_name = fp_node
         .child_arg_text("layer")
@@ -597,12 +723,7 @@ fn parse_footprint(fp_node: &SExpr, fp_id: u32, next_pad_id: &mut u32) -> (Footp
             })
             .unwrap_or_else(|| vec![layer_name.clone()]);
 
-        let net_id = p_node
-            .find_child("net")
-            .and_then(SExpr::as_list)
-            .and_then(|n| n.get(1))
-            .and_then(SExpr::as_u32)
-            .unwrap_or(0);
+        let net_id = net_table.resolve_child(p_node, None);
 
         let pid = *next_pad_id;
         *next_pad_id += 1;

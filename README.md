@@ -18,13 +18,13 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 ### `pcb-core` — Canonical IR, Rail Detection, Probes, Color Schema & Presets
 - Right-handed Z-up canonical `PcbProject` IR (stackup, copper layers, traces, arcs, vias, zones with `area_mm2`/`center_mm`, footprints with `is_connector()`, pads, embedded assets, materials, boundary conditions).
 - Token-based `Net::classify_name` & `guess_rail_voltage` covering ground variants (`GND`, `AGND`, `DGND`, `PGND`, `VSS`, `0V`, `RTN`, `BAT-`, etc.) and voltage literals (`+3V3`, `-12V`, `1V25`, `0V85`, `VBUS`, `VCC`, `VDD`, etc.).
-- Routing-aware `BoundaryConditions::auto_infer_defaults` (`pad_is_routed`) with `enabled`, `is_source` (sink/source), `footprint_id`, and `return_pad_id` GND return-loop modeling.
+- Routing-aware `BoundaryConditions::auto_infer_defaults` (`pad_is_routed`) with context-aware rail voltage inheritance (`+VIN_*`, multi-cell `CELL1..CELLn` + `+BATT`/`+BUCK_*`), power-stage pad selection (`J*`/`Q*`/`L*`/`F*`/shunts over small signal passives), copper-capacity load scaling, `enabled`, `is_source` (sink/source), `footprint_id`, and `return_pad_id` GND return-loop modeling.
 - `discover_kicad_3d_search_paths()` auto-detecting installed KiCad 3D libraries across env vars, `kicad_common.json`, `PATH`, and standard OS install paths (e.g. `C:\Apps\KiCad\share\kicad\3dmodels`).
 - Spatial `Probe` (`LayerDisk` / `Sphere3D`) with `TimeSeriesBuffer`, LTTB downsampling, and RFC-4180 CSV export.
 - Fully editable `UiColorSchema` (hex strings with partial JSON override support) and portable `raptor_presets.json` with atomic writes and `%APPDATA%` fallback.
 
 ### `kicad-io` — KiCad 10 Parser & Demo Board (`feat/kicad-io`)
-- Cooperative-cancellable S-expression parser supporting KiCad 7–10 `.kicad_pcb` and `.kicad_sch` files (plus legacy KiCad 5 `(at (xyz ...))` model offsets and multi-layer zone `filled_polygon` grouping).
+- Cooperative-cancellable S-expression parser supporting KiCad 7–10 `.kicad_pcb` and `.kicad_sch` files — including KiCad 10 (`version 2026+`) string-only `(net "/Name")` inline interning (with KiCad 7–9 integer net compatibility), physical top-to-bottom copper layer ordering (`F.Cu`, `In1.Cu..In30.Cu`, `B.Cu`) independent of KiCad 10 non-monotonic layer IDs, legacy KiCad 5 `(at (xyz ...))` model offsets, and multi-layer zone `filled_polygon` grouping.
 - KiCad 10 `(embedded_files ...)` Base64 + ZSTD decompression with SHA-256 verification and `kicad-embed://` URI mapping.
 - Full stackup Z-coordinate extraction, `Edge.Cuts` contour chaining (with cutouts), rotated footprint-to-board pad transforms, copper zone `filled_polygon` extraction, and schematic value/TDP/property merging.
 - Includes `samples/buck_regulator_demo.kicad_pcb` + `.kicad_sch`: a 4-layer 60×40 mm 24V→5V/4A buck converter using official KiCad 10 footprints and 3D model references, thermal vias, and a deliberate 0.35 mm bottleneck trace for IR drop, current crowding, and thermal validation.
@@ -39,7 +39,7 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - `VramBudget` upfront memory guard (default 70% cap, up to `8M` cells, `0.20 mm` default / down to `0.05 mm`) with automatic grid coarsening warnings so consumer GPUs never OOM.
 - Parallel 2.5D multi-layer PCB rasterizer (`SimGrid`) preserving copper layer Z positions, sub-grid trace width scaling, arcs, rotated/round pads, full pad-area boundary injection with return-pin GND loops, hollow plated via barrel conductance, and component TDP mapping.
 - Strict radius-filtered `evaluate_probes` supporting `LayerDisk` (no cross-layer bleed) and `Sphere3D`, bilinear sub-cell interpolation, and `PeakMax`/`Mean`/`Min`/`RMS`/`IntegralFlux` reductions.
-- **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (adaptive omega, time-sliced `<= 128` sweeps/submit, BFS floating-island Dirichlet anchor guard) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
+- **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (adaptive omega, time-sliced `<= 128` sweeps/submit, BFS floating-island Dirichlet anchor guard, strict `net_id != 0` conduction isolation, and conflicting same-net voltage source diagnostics) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
 - **Implicit Coupled Transient Thermal Solver (`thermal.wgsl` + `thermal.rs`):** Unconditionally stable **Implicit Backward Euler** heat solver solved via race-free Red-Black SOR on both GPU WGSL and CPU Rayon — supporting fine grids and stiff thermal vias with anisotropic Cu/FR-4 conduction, convection + linearized Stefan-Boltzmann radiation, optional 2-way electro-thermal `σ(T)` feedback, analytical steady-state cooling accuracy `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, streaming `SimFrameSnapshot` telemetry, and immediate cooperative cancellation.
 
 ### `raptor-app` — Theme Engine & 4× MSAA 3D PBR Viewport (`feat/raptor-app`)
@@ -108,12 +108,15 @@ Run tests, lint checks, and headless end-to-end smoke test:
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 .\target\release\raptor-app.exe --smoke-test
+.\target\release\raptor-app.exe --smoke-pcb path\to\board.kicad_pcb
 ```
 
-### Verified Status (`fix/zone-selection-and-overlay`)
-- **Automated Tests:** `26/26` passing (`pcb-core`: 6, `kicad-io`: 5, `pcb-mesh3d`: 5 including authentic KiCad `.wrl` loading, outward `F.Cu` normals, and cutout/overlap-aware zone picking, `sim-engine`: 10 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, radius probe isolation, and mid-solve cancellation).
+### Verified Status (`fix/kicad10-nets-and-solver`)
+- **Automated Tests:** `28/28` passing (`pcb-core`: 6, `kicad-io`: 6 including KiCad 10 string-only `(net "/Name")` interning, non-monotonic layer ID physical sorting, and BMS rail voltage inference, `pcb-mesh3d`: 5 including authentic KiCad `.wrl` loading, outward `F.Cu` normals, and cutout/overlap-aware zone picking, `sim-engine`: 11 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, `net_id == 0` short-circuit isolation, radius probe isolation, and mid-solve cancellation).
 - **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
-- **Release Smoke Test:** Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 9 layer meshes + **11/11 authentic KiCad 3D** component instances, auto-detects **3 GND/power rails**, **2 connectors**, and **3 pours/planes**, runs high-res **`300×200×4` (`0.20 mm`)** coupled electro-thermal solve (`gpu=true`, `T=25.0..57.6 °C`, `max_drop=9.1 mV`, 4 frames streamed), and verifies editable JSON color/preset roundtrip.
+- **Release Smoke Tests:**
+  - Demo board (`--smoke-test`): Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 9 layer meshes + **11/11 authentic KiCad 3D** component instances, auto-detects **3 GND/power rails**, **2 connectors**, and **3 pours/planes**, runs high-res **`300×200×4` (`0.20 mm`)** coupled electro-thermal solve (`gpu=true`, `T=25.0..57.6 °C`, `max_drop=9.1 mV`, 4 frames streamed), and verifies editable JSON color/preset roundtrip.
+  - Real KiCad 10 (`version 20260206`) 4-layer 300W BMS board (`--smoke-pcb`): Parses `68` string-only nets (`9` GND/power rails), `105` schematic symbols, `6` connectors, `14` zones in physical `[F.Cu, In1.Cu, In2.Cu, B.Cu]` stackup order; solves `670×391×4` (`0.20 mm`, `786` via links) on RTX 4050 GPU with `/GND = 0.000..0.003 V` (`2.62 mV` drop), `/+VIN_30V = 29.94..30.00 V`, `/+BATT = 16.76..16.80 V`, `/+3V3 = 3.27..3.30 V`, and board `T = 25.0..61.0 °C`.
 - **Architecture Reference:** See [docs/architecture.md](docs/architecture.md) for coordinate conventions, KiCad 10 `embedded_files` decoding, WGSL/CPU parity design, and Phase 2–3 extension points.
 
 ## Roadmap

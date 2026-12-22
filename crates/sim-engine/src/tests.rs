@@ -521,3 +521,76 @@ fn test_high_res_return_pin_ground_bounce_and_coupled_solve() {
         "expected non-zero GND return current density from connector return pin, got {max_gnd_j}"
     );
 }
+
+#[test]
+fn test_ir_drop_unassigned_net_zero_never_shorts_across_board() {
+    // Two adjacent NC (net_id = 0) pads touching an NC (net_id = 0) pour with 0 V and 30 V
+    // must NEVER conduct through unassigned copper to create a board-wide dead short.
+    let src = r#"(kicad_pcb
+      (version 20260206)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Conn"
+        (layer "F.Cu")
+        (at 5 5)
+        (property "Reference" "J1")
+        (property "Value" "TEST")
+        (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net ""))
+        (pad "2" smd rect (at 3 0) (size 2 2) (layers "F.Cu") (net ""))
+      )
+      (zone
+        (net "")
+        (layer "F.Cu")
+        (polygon (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+        (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 19 1) (xy 19 9) (xy 1 9)))
+      )
+    )"#;
+    let mut project =
+        kicad_io::parse_kicad_pcb_str(src, &CancellationToken::new()).expect("parse");
+    project.boundary_conditions.voltage_sources.push(pcb_core::VoltageSource {
+        name: "NC 0V".into(),
+        net_id: 0,
+        footprint_id: Some(1),
+        pad_id: Some(1),
+        voltage_v: 0.0,
+        series_resistance_ohm: 0.0,
+        enabled: true,
+    });
+    project.boundary_conditions.voltage_sources.push(pcb_core::VoltageSource {
+        name: "NC 30V".into(),
+        net_id: 0,
+        footprint_id: Some(1),
+        pad_id: Some(2),
+        voltage_v: 30.0,
+        series_resistance_ohm: 0.0,
+        enabled: true,
+    });
+
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.5,
+        VramBudget {
+            budget_bytes: 256 * 1024 * 1024,
+        },
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+
+    let res = crate::solve_ir_drop(
+        &crate::ComputeContext::cpu_only(),
+        &grid,
+        &crate::IrDropConfig::default(),
+        None,
+        None,
+        &CancellationToken::new(),
+    )
+    .expect("solve ir");
+
+    assert_eq!(
+        res.total_joule_power_w, 0.0,
+        "net_id=0 cells must never short-circuit across copper"
+    );
+    assert_eq!(res.max_j_a_mm2, 0.0);
+}
