@@ -435,3 +435,17 @@ pub struct AssembledScene {
     pub board_max_mm: [f32; 2],
     pub board_thickness_mm: f32,
 }
+
+impl AssembledScene {
+    /// Writes each footprint's resolved `ModelSource` (`Embedded`, `ExternalFile`, `ProceduralIpc`,
+    /// `Placeholder`) back onto `project.footprints` so Explorer badges match actual loaded geometry.
+    pub fn sync_footprint_sources(&self, project: &mut pcb_core::PcbProject) {
+        for inst in &self.instances {
+            if let ElementId::Footprint(fid) = inst.element_id
+                && let Some(fp) = project.footprints.iter_mut().find(|f| f.id == fid)
+            {
+                fp.model_source = inst.source;
+            }
+        }
+    }
+}

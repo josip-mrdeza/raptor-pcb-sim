@@ -461,6 +461,9 @@ impl RaptorApp {
                     self.apply_camera_preset(CameraPreset::Iso);
                 }
                 JobEvent::SceneRebuilt { scene } => {
+                    if let Some(proj) = self.project.as_mut() {
+                        scene.sync_footprint_sources(proj);
+                    }
                     self.scene = scene;
                     self.scene_version += 1;
                     self.status_msg = "Rebuilt 3D PCB assembly.".into();

@@ -156,12 +156,138 @@ fn default_vram_budget_pct() -> u32 {
 fn default_theme_name() -> String {
     "Material Dark Purple".to_string()
 }
+/// Automatically discovers installed KiCad 3D model library directories across
+/// environment variables, `kicad_common.json`, `PATH`, and standard OS install paths.
+/// Existing directories are placed first, deduplicated in discovery order.
+pub fn discover_kicad_3d_search_paths() -> Vec<String> {
+    let mut existing: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_path = |raw: PathBuf| {
+        let s = raw.to_string_lossy().to_string();
+        if s.is_empty() {
+            return;
+        }
+        let key = s.to_ascii_lowercase().replace('\\', "/");
+        if !seen.insert(key) {
+            return;
+        }
+        if raw.is_dir() {
+            existing.push(s);
+        } else {
+            fallback.push(s);
+        }
+    };
+
+    // 1. Environment variables
+    for var in [
+        "KICAD10_3DMODEL_DIR",
+        "KICAD9_3DMODEL_DIR",
+        "KICAD8_3DMODEL_DIR",
+        "KICAD7_3DMODEL_DIR",
+        "KICAD6_3DMODEL_DIR",
+        "KICAD_3DMODEL_DIR",
+        "KISYS3DMOD",
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            push_path(PathBuf::from(val.trim()));
+        }
+    }
+
+    // 2. KiCad user config (`kicad_common.json`)
+    let config_roots: Vec<PathBuf> = {
+        let mut r = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            r.push(PathBuf::from(appdata).join("kicad"));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            r.push(PathBuf::from(&home).join(".config").join("kicad"));
+            r.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Preferences")
+                    .join("kicad"),
+            );
+        }
+        r
+    };
+    for root in config_roots {
+        for ver in ["10.0", "9.0", "8.0", "7.0"] {
+            let cfg_file = root.join(ver).join("kicad_common.json");
+            if let Ok(text) = fs::read_to_string(&cfg_file)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(vars) = val
+                    .get("environment")
+                    .and_then(|e| e.get("vars"))
+                    .and_then(|v| v.as_object())
+            {
+                for (k, v) in vars {
+                    let ku = k.to_ascii_uppercase();
+                    if (ku.contains("3DMODEL") || ku == "KISYS3DMOD")
+                        && let Some(s) = v.as_str()
+                        && !s.trim().is_empty()
+                    {
+                        push_path(PathBuf::from(s.trim()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. PATH lookup for kicad-cli / kicad executable -> ../share/kicad/3dmodels
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for bin in ["kicad-cli.exe", "kicad.exe", "kicad-cli"] {
+                if dir.join(bin).is_file()
+                    && let Some(parent) = dir.parent()
+                {
+                    push_path(parent.join("share").join("kicad").join("3dmodels"));
+                }
+            }
+        }
+    }
+
+    // 4. Common Windows, macOS, and Linux installation roots
+    let mut std_candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Apps\KiCad\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Apps\KiCad\10.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Apps\KiCad\9.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Program Files\KiCad\10.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Program Files\KiCad\9.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Program Files\KiCad\8.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Program Files\KiCad\7.0\share\kicad\3dmodels"),
+        PathBuf::from(r"C:\Program Files\KiCad\share\kicad\3dmodels"),
+        PathBuf::from(r"D:\Apps\KiCad\share\kicad\3dmodels"),
+        PathBuf::from(r"D:\Program Files\KiCad\10.0\share\kicad\3dmodels"),
+        PathBuf::from(r"D:\Program Files\KiCad\9.0\share\kicad\3dmodels"),
+        PathBuf::from(r"D:\Program Files\KiCad\8.0\share\kicad\3dmodels"),
+        PathBuf::from("/usr/share/kicad/3dmodels"),
+        PathBuf::from("/usr/local/share/kicad/3dmodels"),
+        PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("Programs").join("KiCad");
+        for ver in ["10.0", "9.0", "8.0", "7.0"] {
+            std_candidates.push(base.join(ver).join("share").join("kicad").join("3dmodels"));
+        }
+    }
+    for cand in std_candidates {
+        push_path(cand);
+    }
+
+    if existing.is_empty() {
+        fallback.truncate(4);
+        fallback
+    } else {
+        existing
+    }
+}
+
 fn default_kicad_search_paths() -> Vec<String> {
-    vec![
-        r"C:\Program Files\KiCad\10.0\share\kicad\3dmodels".to_string(),
-        r"C:\Program Files\KiCad\9.0\share\kicad\3dmodels".to_string(),
-        r"C:\Program Files\KiCad\8.0\share\kicad\3dmodels".to_string(),
-    ]
+    discover_kicad_3d_search_paths()
 }
 
 impl Default for AppPreferences {

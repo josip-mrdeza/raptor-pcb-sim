@@ -24,7 +24,7 @@
   (symbol (lib_id "Device:L") (at 120 80 0) (unit 1) (dnp no) (exclude_from_sim no)
     (property "Reference" "L1" (at 120 75 0))
     (property "Value" "10uH_SRP1265A" (at 120 85 0))
-    (property "Footprint" "Inductor_SMD:L_12x12mm_H8mm" (at 120 88 0))
+    (property "Footprint" "Inductor_SMD:L_Coilcraft_MSS1278-XXX" (at 120 88 0))
     (property "TDP" "0.85W" (at 120 91 0))
   )
 

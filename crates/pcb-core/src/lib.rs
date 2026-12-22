@@ -23,8 +23,9 @@ pub use model::{
     TraceSegment, Via,
 };
 pub use prefs::{
-    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings, load_preferences,
-    resolve_presets_path, save_preferences_atomic,
+    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings,
+    discover_kicad_3d_search_paths, load_preferences, resolve_presets_path,
+    save_preferences_atomic,
 };
 pub use probe::{
     FieldQuantity, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer, downsample_lttb,

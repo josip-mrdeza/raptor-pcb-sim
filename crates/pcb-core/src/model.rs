@@ -242,7 +242,7 @@ impl ModelSource {
     pub fn badge(self) -> &'static str {
         match self {
             ModelSource::Embedded => "Embedded",
-            ModelSource::ExternalFile => "3D File",
+            ModelSource::ExternalFile => "KiCad 3D",
             ModelSource::ProceduralIpc => "IPC-3D",
             ModelSource::Placeholder => "Proxy",
         }

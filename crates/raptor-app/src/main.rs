@@ -66,10 +66,17 @@ fn run_smoke_test() -> Result<(), String> {
     let mut prefs = AppPreferences::default();
     let scene = assemble_scene(&project, &prefs.ui_colors, &AssemblyOptions::default(), &cancel)
         .map_err(|e| format!("3D assembly failed: {e}"))?;
+    scene.sync_footprint_sources(&mut project);
+    let kicad_3d_count = scene
+        .instances
+        .iter()
+        .filter(|i| i.source == pcb_core::ModelSource::ExternalFile)
+        .count();
     println!(
-        "[smoke] assembled 3D scene: {} layer meshes, {} component instances",
+        "[smoke] assembled 3D scene: {} layer meshes, {} component instances ({} authentic KiCad 3D)",
         scene.layer_meshes.len(),
-        scene.instances.len()
+        scene.instances.len(),
+        kicad_3d_count
     );
 
     let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
