@@ -4,58 +4,65 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 
 ## Overview (Phase 1 MVP)
 
-- **KiCad 10 Native Input:** Parses `.kicad_pcb` and `.kicad_sch` (with KiCad 7–9 compatibility), including stackup definitions, copper zones, vias, traces, arcs, footprints, schematic TDP/value merging, and KiCad 10 ZSTD+Base64 `embedded_files` (`kicad-embed://`).
-- **Fully Assembled 3D PBR Viewport:** Custom `wgpu` 3D renderer inside `eframe`/`egui` with GPU instancing, 3-tier model assembly (embedded/external `.wrl`/`.glb`/`.obj`/`.stl`, parametric IPC-7351 procedural packages, courtyard fallback), BVH element picking, and live heatmap overlays.
+- **KiCad 10 Native Input:** Parses `.kicad_pcb` and `.kicad_sch` (with KiCad 7–9 compatibility), including stackup definitions, copper zones (multi-layer grouped `filled_polygon`s), vias, traces, arcs, footprints, legacy KiCad 5 `(at (xyz ...))` model offsets, schematic TDP/value merging, and KiCad 10 ZSTD+Base64 `embedded_files` (`kicad-embed://`).
+- **Authentic KiCad 3D Models & Zero-Clipping 4× MSAA Viewport:** Custom offscreen **4× MSAA** `wgpu` 3D PBR renderer inside `eframe`/`egui` with two-sided normal shading, 3-point studio lighting, watertight outward-normal stadium traces/arcs (micro Z-staggered), rotated/rounded/oval pads, real NPTH mounting-hole cutouts, per-zone copper pour/plane meshes, full recursive-descent VRML 2.0 (`.wrl`) parser (`DEF`/`USE` materials, `Transform` hierarchy, `earcutr`, `creaseAngle` smooth normals), automatic KiCad library path discovery, BVH element picking, and Y-aligned dilated heatmap overlays.
 - **Portable GPU Compute + CPU Fallback:** Runs `wgpu` WGSL compute shaders with time-sliced submissions and a VRAM budget guard, automatically falling back to multithreaded `rayon` CPU solvers. Includes a feature-gated `cuda` slot for a future native CUDA backend.
-- **Phase 1 Physics Solvers:**
-  - 2.5D Multi-Layer DC IR Drop, Voltage Drop, Current Density & Hotpath Solver (Red-Black SOR)
-  - Coupled 2.5D/3D Layered Transient Thermal Solver with optional 2-way electro-thermal resistance feedback
-- **Spatial Probes & Side-Menu Time Graphs:** Layer-locked 2D disk or 3D sphere probes with strict radius filtering, sub-cell interpolation, color-coded `egui_plot` time-series charts, LTTB downsampling, and CSV export.
+- **High-Resolution Phase 1 Physics Solvers (`0.20 mm` default, down to `0.05 mm`):**
+  - 2.5D Multi-Layer DC IR Drop, Voltage Drop, Current Density & Hotpath Solver (adaptive Red-Black SOR with BFS floating-island anchor guard, pad-area boundary injection, and return-pin GND loop modeling)
+  - Unconditionally stable **Implicit Backward Euler** Coupled 2.5D/3D Layered Transient Thermal Solver (race-free Red-Black SOR on both GPU WGSL and CPU Rayon) with optional 2-way electro-thermal resistance feedback
+- **Connector Sources, Auto-Detected Rails/Pours & Spatial Probes:** Automatically detects GND/voltage rails (`GND`, `AGND`, `PGND`, `VSS`, `+3V3`, `-12V`, `1V8`, `VBUS`, etc.) and lists them with their toggleable copper pours/planes in the left Explorer. Attach voltage sources or current sinks/sources (with waveforms and GND return pins) directly to connector pins. Includes layer-locked 2D disk or 3D sphere probes rendered as crisp annular rings with beacon pins, `egui_plot` time-series charts, LTTB downsampling, and CSV export.
 - **Editable JSON Color Schema & Presets:** Material Design 3 Dark theme with purple accents by default, stored as human-readable hex strings inside portable `raptor_presets.json` next to the app directory (with `%APPDATA%` fallback).
 
 ## Completed Features (Phase 1 MVP Progress)
 
-### `pcb-core` — Canonical IR, Probes, Color Schema & Presets
-- Right-handed Z-up canonical `PcbProject` IR (stackup, copper layers, traces, arcs, vias, zones, footprints, pads, embedded assets, materials, boundary conditions).
+### `pcb-core` — Canonical IR, Rail Detection, Probes, Color Schema & Presets
+- Right-handed Z-up canonical `PcbProject` IR (stackup, copper layers, traces, arcs, vias, zones with `area_mm2`/`center_mm`, footprints with `is_connector()`, pads, embedded assets, materials, boundary conditions).
+- Token-based `Net::classify_name` & `guess_rail_voltage` covering ground variants (`GND`, `AGND`, `DGND`, `PGND`, `VSS`, `0V`, `RTN`, `BAT-`, etc.) and voltage literals (`+3V3`, `-12V`, `1V25`, `0V85`, `VBUS`, `VCC`, `VDD`, etc.).
+- Routing-aware `BoundaryConditions::auto_infer_defaults` (`pad_is_routed`) with `enabled`, `is_source` (sink/source), `footprint_id`, and `return_pad_id` GND return-loop modeling.
+- `discover_kicad_3d_search_paths()` auto-detecting installed KiCad 3D libraries across env vars, `kicad_common.json`, `PATH`, and standard OS install paths (e.g. `C:\Apps\KiCad\share\kicad\3dmodels`).
 - Spatial `Probe` (`LayerDisk` / `Sphere3D`) with `TimeSeriesBuffer`, LTTB downsampling, and RFC-4180 CSV export.
 - Fully editable `UiColorSchema` (hex strings with partial JSON override support) and portable `raptor_presets.json` with atomic writes and `%APPDATA%` fallback.
 
 ### `kicad-io` — KiCad 10 Parser & Demo Board (`feat/kicad-io`)
-- Cooperative-cancellable S-expression parser supporting KiCad 7–10 `.kicad_pcb` and `.kicad_sch` files.
+- Cooperative-cancellable S-expression parser supporting KiCad 7–10 `.kicad_pcb` and `.kicad_sch` files (plus legacy KiCad 5 `(at (xyz ...))` model offsets and multi-layer zone `filled_polygon` grouping).
 - KiCad 10 `(embedded_files ...)` Base64 + ZSTD decompression with SHA-256 verification and `kicad-embed://` URI mapping.
 - Full stackup Z-coordinate extraction, `Edge.Cuts` contour chaining (with cutouts), rotated footprint-to-board pad transforms, copper zone `filled_polygon` extraction, and schematic value/TDP/property merging.
-- Includes `samples/buck_regulator_demo.kicad_pcb` + `.kicad_sch`: a 4-layer 60×40 mm 24V→5V/4A buck converter with thermal vias and a deliberate 0.35 mm bottleneck trace for IR drop, current crowding, and thermal validation.
+- Includes `samples/buck_regulator_demo.kicad_pcb` + `.kicad_sch`: a 4-layer 60×40 mm 24V→5V/4A buck converter using official KiCad 10 footprints and 3D model references, thermal vias, and a deliberate 0.35 mm bottleneck trace for IR drop, current crowding, and thermal validation.
 
-### `pcb-mesh3d` — 3D Board Assembly & BVH Picker (`feat/pcb-mesh3d`)
-- Extrudes FR-4 dielectric substrate (`earcutr` with cutouts), per-layer copper traces/zones/pads, and plated vias into right-handed Z-up 3D geometry.
-- 3-tier parallel (`rayon`) component assembly with GPU instancing deduplication: (1) embedded/local `.wrl` (built-in VRML 2.0 parser), `.glb`/`.gltf`, `.obj`, `.stl`; (2) parametric IPC-7351 procedural packages (SMD passives, SOIC/QFP/QFN, DPAK/TO-252, inductors, electrolytic caps, terminal blocks); (3) courtyard proxy fallback.
-- AABB BVH ray picker (`BvhPicker`) with semantic priority ordering for component/via/pad/trace/zone selection cycling.
+### `pcb-mesh3d` — Authentic KiCad 3D Assembly & Zero-Clipping Geometry (`feat/pcb-mesh3d`)
+- Extrudes FR-4 dielectric substrate (`earcutr` with real NPTH mounting-hole cutouts & bore walls), per-zone toggleable copper pours/planes, watertight outward-normal stadium traces and `TraceArc`s (strict Z-tiering + micro stagger to prevent z-fighting), rotated/rounded/oval pads, and 24-segment annular plated vias with dark drill bore caps.
+- 3-tier parallel (`rayon`) component assembly with GPU instancing deduplication: (1) embedded `kicad-embed://`, explicit `model_refs`, or auto-resolved official KiCad `.3dshapes` / `.pretty/*.kicad_mod` (full recursive-descent VRML 2.0 `.wrl` parser with `DEF`/`USE` materials, order-independent `Shape`, `Transform` hierarchy, `earcutr` polygons, `creaseAngle` smooth normals, plus `.glb`/`.gltf`/`.obj`/`.stl`); (2) parametric IPC-7351 procedural packages; (3) courtyard proxy fallback. Syncs resolved `ModelSource` (`[KiCad 3D]` / `[Embedded]` / `[IPC-3D]`) back to Explorer badges.
+- AABB BVH ray picker (`BvhPicker`) with semantic priority ordering for component/via/pad/trace/arc/zone selection cycling.
 
-### `sim-engine` — Compute Backend & Multilayer Grid (`feat/sim-engine`)
+### `sim-engine` — Compute Backend & High-Res Multiphysics Grid (`feat/sim-engine`)
 - Portable `ComputeContext` wrapping a headless `wgpu` WGSL compute device (DX12/Vulkan/Metal) with automatic multithreaded `rayon` CPU fallback and a feature-gated `cuda` stub (`--features cuda`) for Phase 3.
-- `VramBudget` upfront memory guard (default 70% cap) with automatic grid coarsening warnings so consumer GPUs never OOM.
-- Parallel 2.5D multi-layer PCB rasterizer (`SimGrid`) preserving copper layer Z positions, sub-grid trace width scaling, hollow plated via barrel conductance, and boundary condition / TDP mapping.
+- `VramBudget` upfront memory guard (default 70% cap, up to `8M` cells, `0.20 mm` default / down to `0.05 mm`) with automatic grid coarsening warnings so consumer GPUs never OOM.
+- Parallel 2.5D multi-layer PCB rasterizer (`SimGrid`) preserving copper layer Z positions, sub-grid trace width scaling, arcs, rotated/round pads, full pad-area boundary injection with return-pin GND loops, hollow plated via barrel conductance, and component TDP mapping.
 - Strict radius-filtered `evaluate_probes` supporting `LayerDisk` (no cross-layer bleed) and `Sphere3D`, bilinear sub-cell interpolation, and `PeakMax`/`Mean`/`Min`/`RMS`/`IntegralFlux` reductions.
-- **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (time-sliced `<= 64` sweeps/submit) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
-- **Coupled Transient Thermal Solver (`thermal.wgsl` + `thermal.rs`):** Race-free ping-pong explicit finite-volume heat solver with anisotropic Cu/FR-4 conduction, thermal via links, convection + Stefan-Boltzmann radiation, automatic CFL-safe timestepping, optional 2-way electro-thermal `σ(T)` feedback, analytical steady-state cooling accuracy `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, streaming `SimFrameSnapshot` telemetry, and immediate cooperative cancellation.
+- **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (adaptive omega, time-sliced `<= 128` sweeps/submit, BFS floating-island Dirichlet anchor guard) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
+- **Implicit Coupled Transient Thermal Solver (`thermal.wgsl` + `thermal.rs`):** Unconditionally stable **Implicit Backward Euler** heat solver solved via race-free Red-Black SOR on both GPU WGSL and CPU Rayon — supporting fine grids and stiff thermal vias with anisotropic Cu/FR-4 conduction, convection + linearized Stefan-Boltzmann radiation, optional 2-way electro-thermal `σ(T)` feedback, analytical steady-state cooling accuracy `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, streaming `SimFrameSnapshot` telemetry, and immediate cooperative cancellation.
 
-### `raptor-app` — Theme Engine & 3D PBR Viewport (`feat/raptor-app`)
+### `raptor-app` — Theme Engine & 4× MSAA 3D PBR Viewport (`feat/raptor-app`)
 - Live Material Design 3 Dark theme engine (`apply_theme`) driven by editable hex tokens in `UiColorSchema` — updates surfaces, purple accents, borders, text, layer colors, and probe palettes immediately without restarting.
-- Custom offscreen Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with studio lighting, instanced component meshes, automatic Board Ghost Mode, `Rgba8Unorm` colormapped heatmap overlays, selection bounding highlights, and translucent 3D probe disks/spheres.
+- Custom offscreen **4× MSAA** Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with two-sided normal shading, 3-point studio lighting, instanced authentic KiCad 3D component meshes, automatic Board Ghost Mode, Y-aligned dilated `Rgba8Unorm` colormapped heatmap overlays, selection bounding highlights, thin annular 3D probe rings with beacon pins, and 3D voltage/current terminal markers.
 - Right-handed Z-up `OrbitCamera` with `Top`/`Bottom`/`Iso`/`Front`/focus presets and NDC-exact ray casting for BVH picking.
 
 ### `raptor-app` — Desktop Workspace, Graphs & Editable JSON Presets (`feat/raptor-app`)
 - **Cancellable Multithreaded `JobManager`:** KiCad loading, 3D assembly, grid rasterization, and GPU/CPU solves run off the UI thread with live progress bar and instant **Cancel (`Esc`)**.
-- **Explorer Left Panel:** Searchable Layers (with color swatches and visibility toggles), Probes (add/delete, color picker synced to graphs, radius slider, `LayerDisk` / `Sphere3D`, reduction mode), Hotpaths (click to zoom directly to critical bottleneck traces/vias), Components (model source badges), and Nets.
+- **Explorer Left Panel:**
+  - **Layers:** Searchable layer list with color swatches, visibility toggles, `3D Components`, `3D Probes`, and `3D Source Markers`.
+  - **Power Rails & Pours (default open):** Automatically lists detected GND, power/voltage, and poured nets with rail-level & per-zone visibility checkboxes, plane/pour classification with mm² area, click-to-focus, and quick `+V`/`+I` buttons.
+  - **Connectors & Sources (default open):** Lists detected connectors (`J*`, `P*`, `CN*`, terminal blocks, headers, etc.) with per-pin `+V`/`+I` attachment and inline editable controls (enable, voltage/series R, current A, Sink/Source toggle, waveform `Constant`/`Step`/`Pulse`, return pin selector, delete).
+  - **Probes, Hotpaths, Components (`[KiCad 3D]`/`[Embedded]`/`[IPC-3D]` badges), and Nets.**
 - **Right Side Menu:**
   - **Time Graphs Tab:** Color-coded `egui_plot` curves synchronized with 3D probes, interactive legend, field selector (`Temperature °C`, `Voltage V`, `Voltage Drop mV`, `Current Density A/mm²`, `Power Density mW/mm³`), LTTB downsampling, live numeric readouts, and **Export CSV**.
-  - **Inspector Tab:** Full CAD properties, editable component TDP Watts, editable net voltage sources / current loads, and live simulation metrics.
+  - **Inspector Tab:** Full CAD properties, pins & attach source/load table for selected footprints/pads, zone area & visibility toggle, editable component TDP Watts, editable net voltage sources / current loads, and live simulation metrics.
 - **Floating Heatmap Colorbar Legend:** Shown over the 3D viewport whenever a simulation overlay is active, with automatic Board Ghost Mode.
 - **Preferences & Presets Modal (`raptor_presets.json`):**
   - Stored portably next to the executable (`<exe_dir>/raptor_presets.json`) when writable, automatically falling back to `%APPDATA%\RaptorPcbSim\raptor_presets.json`.
   - **Theme & Colors Tab:** Built-in schemas (`Material Dark Purple`, `Obsidian Violet`, `Midnight Teal`, `High Contrast Dark`) plus individual color pickers for every UI, viewport, and PCB layer token — all saved as human-readable hex strings with live hot-reload.
   - **JSON Presets Tab:** Save/Load/Delete named presets, Import/Export JSON, **Reload JSON from Disk**, Reset Defaults.
-  - **Compute & Solver Tab:** Auto GPU→CPU / Force GPU / Force CPU, VRAM cap %, grid resolution, thermal environment, 2-way coupling, KiCad 10 3D library search paths.
+  - **Compute & Solver Tab:** Auto GPU→CPU / Force GPU / Force CPU, VRAM cap %, grid resolution (`0.05..=2.0 mm` with live cell count preview), thermal environment, 2-way coupling, and KiCad 3D library search path manager (`+ Add Path`, `Browse Folder…`, `Auto-Detect KiCad`, `Rebuild 3D`).
 
 ## Editable JSON Color Schema Example (`raptor_presets.json`)
 
@@ -103,10 +110,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 .\target\release\raptor-app.exe --smoke-test
 ```
 
-### Verified Phase 1 Status (`v0.1.0`)
-- **Automated Tests:** `21/21` passing (`pcb-core`: 4, `kicad-io`: 5, `pcb-mesh3d`: 3, `sim-engine`: 9 including analytical IR drop `< 1.5%`, analytical thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, radius probe isolation, and mid-solve cancellation).
+### Verified Status (`feat/kicad-3d-sim-sources`)
+- **Automated Tests:** `25/25` passing (`pcb-core`: 6, `kicad-io`: 5, `pcb-mesh3d`: 4 including authentic KiCad `.wrl` loading & outward `F.Cu` normals, `sim-engine`: 10 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, radius probe isolation, and mid-solve cancellation).
 - **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
-- **Release Smoke Test:** Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 6 layer meshes + 15 component instances, runs coupled electro-thermal solve (`gpu=true`, `T=25.0..64.0 °C`), and verifies editable JSON color/preset roundtrip.
+- **Release Smoke Test:** Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 9 layer meshes + **11/11 authentic KiCad 3D** component instances, auto-detects **3 GND/power rails**, **2 connectors**, and **3 pours/planes**, runs high-res **`300×200×4` (`0.20 mm`)** coupled electro-thermal solve (`gpu=true`, `T=25.0..57.6 °C`, `max_drop=9.1 mV`, 4 frames streamed), and verifies editable JSON color/preset roundtrip.
 - **Architecture Reference:** See [docs/architecture.md](docs/architecture.md) for coordinate conventions, KiCad 10 `embedded_files` decoding, WGSL/CPU parity design, and Phase 2–3 extension points.
 
 ## Roadmap

@@ -66,21 +66,42 @@ fn run_smoke_test() -> Result<(), String> {
     let mut prefs = AppPreferences::default();
     let scene = assemble_scene(&project, &prefs.ui_colors, &AssemblyOptions::default(), &cancel)
         .map_err(|e| format!("3D assembly failed: {e}"))?;
+    scene.sync_footprint_sources(&mut project);
+    let kicad_3d_count = scene
+        .instances
+        .iter()
+        .filter(|i| i.source == pcb_core::ModelSource::ExternalFile)
+        .count();
     println!(
-        "[smoke] assembled 3D scene: {} layer meshes, {} component instances",
+        "[smoke] assembled 3D scene: {} layer meshes, {} component instances ({} authentic KiCad 3D)",
         scene.layer_meshes.len(),
-        scene.instances.len()
+        scene.instances.len(),
+        kicad_3d_count
     );
 
     let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
     let grid = SimGrid::build(
         &project,
         &MaterialLibrary::default_engineering(),
-        0.5,
+        prefs.sim_defaults.cell_size_mm,
         budget,
         &cancel,
     )
     .map_err(|e| format!("grid build failed: {e}"))?;
+    let rails = project
+        .nets
+        .iter()
+        .filter(|n| n.hint != pcb_core::NetClassHint::Signal)
+        .count();
+    let conns = project.footprints.iter().filter(|f| f.is_connector()).count();
+    println!(
+        "[smoke] high-res grid: {}×{}×{} ({:.2} mm) | auto-detected {rails} GND/power rails, {conns} connectors, {} pours/planes",
+        grid.nx,
+        grid.ny,
+        grid.num_layers,
+        grid.cell_size_mm,
+        project.zones.len()
+    );
 
     let q1 = project.footprint_by_ref("Q1").ok_or("missing Q1 in demo")?;
     let probes = vec![Probe {

@@ -20,11 +20,12 @@ pub use materials::{Material, MaterialId, MaterialLibrary};
 pub use model::{
     BoardOutline, CopperZone, EmbeddedAsset, Footprint, LayerKind, ModelRef, ModelSource, Net,
     NetClassHint, Pad, PadKind, PadShape, PcbProject, Stackup, StackupLayer, TraceArc,
-    TraceSegment, Via,
+    TraceSegment, Via, guess_rail_voltage,
 };
 pub use prefs::{
-    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings, load_preferences,
-    resolve_presets_path, save_preferences_atomic,
+    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings,
+    discover_kicad_3d_search_paths, load_preferences, resolve_presets_path,
+    save_preferences_atomic,
 };
 pub use probe::{
     FieldQuantity, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer, downsample_lttb,

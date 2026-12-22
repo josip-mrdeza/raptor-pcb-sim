@@ -168,7 +168,10 @@ impl JobManager {
             ctx.request_repaint();
 
             let scene = match assemble_scene(&project, &colors, &opts, &cancel) {
-                Ok(s) => Arc::new(s),
+                Ok(s) => {
+                    s.sync_footprint_sources(&mut project);
+                    Arc::new(s)
+                }
                 Err(_) => {
                     let _ = tx.send(JobEvent::Cancelled {
                         label: label.into(),

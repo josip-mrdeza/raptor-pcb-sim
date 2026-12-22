@@ -5,10 +5,11 @@ use crate::types::{AssembledScene, MeshData, ModelInstance, Vertex};
 use crate::vrml_parser::parse_vrml_bytes;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use pcb_core::{
-    CancellationToken, CancelledError, ElementId, Footprint, ModelSource, PcbProject, UiColorSchema,
+    CancellationToken, CancelledError, ElementId, Footprint, ModelRef, ModelSource, PcbProject,
+    UiColorSchema, discover_kicad_3d_search_paths,
 };
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,8 @@ pub struct AssemblyOptions {
 }
 
 /// Runs the parallel, cancellable 3-tier PCB 3D assembly pipeline:
-/// 1. Embedded (`kicad-embed://`) or local `.wrl` / `.glb` / `.gltf` / `.obj` / `.stl`
+/// 1. Embedded (`kicad-embed://`), explicit KiCad model refs, or auto-resolved official KiCad `.3dshapes`
+///    (`.wrl` / `.glb` / `.gltf` / `.obj` / `.stl`)
 /// 2. Parametric IPC-7351 procedural 3D generator
 /// 3. Courtyard proxy fallback
 pub fn assemble_scene(
@@ -33,13 +35,16 @@ pub fn assemble_scene(
     let (board_min_mm, board_max_mm) = project.board_bounds_mm();
     let total_t = project.stackup.total_thickness_mm.max(0.4);
 
+    // Combine user-configured search paths with auto-discovered KiCad 3D libraries (deduplicated).
+    let effective_paths = build_effective_search_paths(&options.search_paths);
+
     // Resolve each footprint's mesh in parallel (with cancellation checks).
     let resolved: Result<Vec<(FootprintMeshResolved, u32)>, CancelledError> = project
         .footprints
         .par_iter()
         .map(|fp| {
             cancel.check()?;
-            let res = resolve_footprint_mesh(fp, project, options);
+            let res = resolve_footprint_mesh(fp, project, &effective_paths);
             Ok((res, fp.id))
         })
         .collect();
@@ -53,6 +58,10 @@ pub fn assemble_scene(
         let Some(fp) = project.footprints.iter().find(|f| f.id == fp_id) else {
             continue;
         };
+        // Skip solid body instances for mounting holes (already cut through the substrate).
+        if res.mesh.is_empty() {
+            continue;
+        }
         let mesh_idx = if let Some(&idx) = mesh_cache.get(&res.cache_key) {
             idx
         } else {
@@ -63,7 +72,8 @@ pub fn assemble_scene(
         };
 
         let is_bottom = fp.layer_name == "B.Cu";
-        let z_mount = if is_bottom { -0.02 } else { total_t + 0.02 };
+        // Mount flush on top of outer solder pads (pads top at total_t + 0.048 / bottom at -0.048).
+        let z_mount = if is_bottom { -0.049 } else { total_t + 0.049 };
         let flip = if is_bottom {
             Quat::from_rotation_x(std::f32::consts::PI)
         } else {
@@ -116,6 +126,22 @@ pub fn assemble_scene(
     })
 }
 
+fn build_effective_search_paths(user_paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in user_paths.iter().chain(discover_kicad_3d_search_paths().iter()) {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase().replace('\\', "/");
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 struct FootprintMeshResolved {
     cache_key: String,
     mesh: MeshData,
@@ -123,21 +149,46 @@ struct FootprintMeshResolved {
     extra_local_xform: Mat4,
 }
 
+fn model_ref_matrix(mref: &ModelRef) -> Mat4 {
+    // KiCad applies rotation as Rz(-rz) * Ry(-ry) * Rx(-rx) on top of scale, then offset.
+    Mat4::from_translation(Vec3::from_array(mref.offset_mm))
+        * Mat4::from_quat(Quat::from_euler(
+            EulerRot::ZYX,
+            (-mref.rotate_deg[2]).to_radians(),
+            (-mref.rotate_deg[1]).to_radians(),
+            (-mref.rotate_deg[0]).to_radians(),
+        ))
+        * Mat4::from_scale(Vec3::from_array(mref.scale))
+}
+
 fn resolve_footprint_mesh(
     fp: &Footprint,
     project: &PcbProject,
-    options: &AssemblyOptions,
+    search_paths: &[String],
 ) -> FootprintMeshResolved {
-    // Tier 1: Try embedded_files (`kicad-embed://`) or local library files.
+    // Mounting holes are cut directly through the FR-4 substrate; no solid cylinder body.
+    let lib_up = fp.library_id.to_ascii_uppercase();
+    if lib_up.contains("MOUNTINGHOLE")
+        || (!fp.pad_ids.is_empty()
+            && fp.pad_ids.iter().all(|pid| {
+                project
+                    .pads
+                    .iter()
+                    .find(|p| p.id == *pid)
+                    .is_some_and(|p| p.kind == pcb_core::PadKind::NpThruHole)
+            }))
+    {
+        return FootprintMeshResolved {
+            cache_key: "hole:empty".to_string(),
+            mesh: MeshData::default(),
+            source: ModelSource::ProceduralIpc,
+            extra_local_xform: Mat4::IDENTITY,
+        };
+    }
+
+    // Tier 1a: Explicit embedded_files (`kicad-embed://`) or local library refs on footprint.
     for mref in &fp.model_refs {
-        let extra = Mat4::from_translation(Vec3::from_array(mref.offset_mm))
-            * Mat4::from_quat(Quat::from_euler(
-                EulerRot::XYZ,
-                mref.rotate_deg[0].to_radians(),
-                mref.rotate_deg[1].to_radians(),
-                mref.rotate_deg[2].to_radians(),
-            ))
-            * Mat4::from_scale(Vec3::from_array(mref.scale));
+        let extra = model_ref_matrix(mref);
 
         if let Some(asset) = project.embedded_assets.get(&mref.path)
             && let Ok(mesh) = load_mesh_from_bytes(&asset.name, &asset.bytes)
@@ -150,7 +201,7 @@ fn resolve_footprint_mesh(
             };
         }
 
-        if let Some(disk_path) = find_model_file_on_disk(&mref.path, project, options)
+        if let Some(disk_path) = find_model_file_on_disk(&mref.path, project, search_paths)
             && let Ok(bytes) = fs::read(&disk_path)
             && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
         {
@@ -163,27 +214,195 @@ fn resolve_footprint_mesh(
         }
     }
 
+    // Tier 1b: Auto-resolve authentic KiCad library 3D model from `library_id` ("Lib:Footprint").
+    if let Some((lib, fp_name)) = fp.library_id.split_once(':') {
+        let lib = lib.trim();
+        let fp_name = fp_name.trim();
+        if !lib.is_empty() && !fp_name.is_empty() {
+            // 1. Exact `<3dmodels>/<Lib>.3dshapes/<Footprint>.{wrl,glb,gltf,obj,stl}`
+            for dir in search_paths {
+                let shape_dir = Path::new(dir).join(format!("{lib}.3dshapes"));
+                if shape_dir.is_dir() {
+                    for ext in ["wrl", "glb", "gltf", "obj", "stl"] {
+                        let cand = shape_dir.join(format!("{fp_name}.{ext}"));
+                        if cand.is_file()
+                            && let Ok(bytes) = fs::read(&cand)
+                            && let Ok(mesh) = load_mesh_from_bytes(&cand.to_string_lossy(), &bytes)
+                        {
+                            return FootprintMeshResolved {
+                                cache_key: format!("file:{}", cand.display()),
+                                mesh,
+                                source: ModelSource::ExternalFile,
+                                extra_local_xform: Mat4::IDENTITY,
+                            };
+                        }
+                    }
+                }
+            }
+
+            // 2. Sibling `<3dmodels>/../footprints/<Lib>.pretty/<Footprint>.kicad_mod` -> parse its `(model ...)` ref
+            for dir in search_paths {
+                if let Some(share_kicad) = Path::new(dir).parent() {
+                    let kmod = share_kicad
+                        .join("footprints")
+                        .join(format!("{lib}.pretty"))
+                        .join(format!("{fp_name}.kicad_mod"));
+                    if kmod.is_file()
+                        && let Ok(text) = fs::read_to_string(&kmod)
+                        && let Some(mref) = extract_first_model_ref(&text)
+                        && let Some(disk_path) =
+                            find_model_file_on_disk(&mref.path, project, search_paths)
+                        && let Ok(bytes) = fs::read(&disk_path)
+                        && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
+                    {
+                        return FootprintMeshResolved {
+                            cache_key: format!("file:{}", disk_path.display()),
+                            mesh,
+                            source: ModelSource::ExternalFile,
+                            extra_local_xform: model_ref_matrix(&mref),
+                        };
+                    }
+                }
+            }
+
+            // 3. Fuzzy prefix match in `<3dmodels>/<Lib>.3dshapes/` (e.g. `QFN-16-1EP_4x4mm_P0.65mm` or `CP_Elec_8x10.2`)
+            for dir in search_paths {
+                let shape_dir = Path::new(dir).join(format!("{lib}.3dshapes"));
+                if !shape_dir.is_dir() {
+                    continue;
+                }
+                if let Some(disk_path) = find_fuzzy_shape_in_dir(&shape_dir, fp_name)
+                    && let Ok(bytes) = fs::read(&disk_path)
+                    && let Ok(mesh) = load_mesh_from_bytes(&disk_path.to_string_lossy(), &bytes)
+                {
+                    return FootprintMeshResolved {
+                        cache_key: format!("file:{}", disk_path.display()),
+                        mesh,
+                        source: ModelSource::ExternalFile,
+                        extra_local_xform: Mat4::IDENTITY,
+                    };
+                }
+            }
+        }
+    }
+
     // Tier 2/3: Parametric IPC-7351 procedural 3D package (or courtyard proxy).
     let (mesh, source) = generate_ipc_package_mesh(fp);
     FootprintMeshResolved {
-        cache_key: format!("ipc:{}:{}", fp.library_id, fp.reference.chars().next().unwrap_or('X')),
+        cache_key: format!(
+            "ipc:{}:{}",
+            fp.library_id,
+            fp.reference.chars().next().unwrap_or('X')
+        ),
         mesh,
         source,
         extra_local_xform: Mat4::IDENTITY,
     }
 }
 
+fn find_fuzzy_shape_in_dir(shape_dir: &Path, fp_name: &str) -> Option<PathBuf> {
+    let target_lo = fp_name.to_ascii_lowercase();
+    let trimmed_base = target_lo
+        .rsplit_once('.')
+        .map(|(a, _)| a.to_string())
+        .unwrap_or_else(|| target_lo.clone());
+
+    let mut best: Option<(usize, PathBuf)> = None;
+    let Ok(entries) = fs::read_dir(shape_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "wrl" | "glb" | "gltf" | "obj" | "stl") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let score = if stem == target_lo {
+            1000
+        } else if stem.starts_with(&target_lo) {
+            500usize.saturating_sub(stem.len().saturating_sub(target_lo.len()))
+        } else if target_lo.starts_with(&stem) && stem.len() >= 6 {
+            350usize.saturating_sub(target_lo.len().saturating_sub(stem.len()))
+        } else if trimmed_base.len() >= 8 && stem.starts_with(&trimmed_base) {
+            250usize.saturating_sub(stem.len().saturating_sub(trimmed_base.len()))
+        } else {
+            continue;
+        };
+        let bonus = if ext == "wrl" { 20 } else { 0 };
+        let total = score + bonus;
+        if best.as_ref().is_none_or(|(b, _)| total > *b) {
+            best = Some((total, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn extract_first_model_ref(kicad_mod: &str) -> Option<ModelRef> {
+    let idx = kicad_mod.find("(model ")?;
+    let rest = &kicad_mod[idx + 7..];
+    let q_start = rest.find('"')?;
+    let after_q = &rest[q_start + 1..];
+    let q_end = after_q.find('"')?;
+    let path = after_q[..q_end].to_string();
+    let tail = &after_q[q_end + 1..];
+
+    let parse_xyz = |tag: &str, default: [f32; 3]| -> [f32; 3] {
+        let needle = format!("({tag}");
+        let Some(ti) = tail.find(&needle) else {
+            return default;
+        };
+        let sub = &tail[ti..];
+        let Some(xi) = sub.find("(xyz ") else {
+            return default;
+        };
+        let vals_str = &sub[xi + 5..];
+        let end = vals_str.find(')').unwrap_or(vals_str.len());
+        let nums: Vec<f32> = vals_str[..end]
+            .split_whitespace()
+            .filter_map(|t| t.parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            [nums[0], nums[1], nums[2]]
+        } else {
+            default
+        }
+    };
+
+    Some(ModelRef {
+        path,
+        offset_mm: parse_xyz("offset", [0.0, 0.0, 0.0]),
+        scale: parse_xyz("scale", [1.0, 1.0, 1.0]),
+        rotate_deg: parse_xyz("rotate", [0.0, 0.0, 0.0]),
+    })
+}
+
 fn find_model_file_on_disk(
     raw_ref: &str,
     project: &PcbProject,
-    options: &AssemblyOptions,
+    search_paths: &[String],
 ) -> Option<PathBuf> {
-    let candidates = expand_model_candidates(raw_ref, project, options);
+    let candidates = expand_model_candidates(raw_ref, project, search_paths);
     for c in candidates {
         if c.is_file() {
-            return Some(c);
+            let ext = c
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "step" && ext != "stp" {
+                return Some(c);
+            }
         }
-        // For `.step`/`.stp` refs, prefer sibling `.wrl`/`.glb`/`.obj`/`.stl` (KiCad ships both).
+        // For `.step`/`.stp` refs, prefer sibling `.wrl`/`.glb`/`.gltf`/`.obj`/`.stl` (KiCad ships both).
         let ext = c
             .extension()
             .and_then(|e| e.to_str())
@@ -201,27 +420,64 @@ fn find_model_file_on_disk(
     None
 }
 
+fn expand_kicad_vars(raw_ref: &str) -> String {
+    let mut s = raw_ref.to_string();
+    for prefix in [
+        "${KICAD10_3DMODEL_DIR}/",
+        "${KICAD9_3DMODEL_DIR}/",
+        "${KICAD8_3DMODEL_DIR}/",
+        "${KICAD7_3DMODEL_DIR}/",
+        "${KICAD6_3DMODEL_DIR}/",
+        "${KICAD_3DMODEL_DIR}/",
+        "${KISYS3DMOD}/",
+        "${KIPRJMOD}/",
+        "${KICAD10_3DMODEL_DIR}\\",
+        "${KICAD9_3DMODEL_DIR}\\",
+        "${KICAD8_3DMODEL_DIR}\\",
+        "${KICAD7_3DMODEL_DIR}\\",
+        "${KICAD6_3DMODEL_DIR}\\",
+        "${KICAD_3DMODEL_DIR}\\",
+        "${KISYS3DMOD}\\",
+        "${KIPRJMOD}\\",
+    ] {
+        s = s.replace(prefix, "");
+    }
+    // Expand any remaining `${ENV_VAR}` if set in process environment.
+    while let Some(start) = s.find("${") {
+        let Some(rel_end) = s[start + 2..].find('}') else {
+            break;
+        };
+        let end = start + 2 + rel_end;
+        let var_name = &s[start + 2..end];
+        if let Ok(val) = std::env::var(var_name) {
+            s.replace_range(start..=end, &val);
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 fn expand_model_candidates(
     raw_ref: &str,
     project: &PcbProject,
-    options: &AssemblyOptions,
+    search_paths: &[String],
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let stripped = raw_ref
-        .replace("${KICAD10_3DMODEL_DIR}/", "")
-        .replace("${KICAD9_3DMODEL_DIR}/", "")
-        .replace("${KICAD8_3DMODEL_DIR}/", "")
-        .replace("${KICAD7_3DMODEL_DIR}/", "")
-        .replace("${KIPRJMOD}/", "");
+    let stripped = expand_kicad_vars(raw_ref);
 
-    let p = Path::new(raw_ref);
+    let p = Path::new(&stripped);
     if p.is_absolute() {
         out.push(p.to_path_buf());
+    }
+    let raw_p = Path::new(raw_ref);
+    if raw_p.is_absolute() && raw_p != p {
+        out.push(raw_p.to_path_buf());
     }
     if let Some(base) = project.source_pcb_path.as_ref().and_then(|f| f.parent()) {
         out.push(base.join(&stripped));
     }
-    for dir in &options.search_paths {
+    for dir in search_paths {
         out.push(Path::new(dir).join(&stripped));
     }
     out
@@ -241,7 +497,12 @@ fn load_mesh_from_bytes(name: &str, bytes: &[u8]) -> Result<MeshData, String> {
             let v0 = stl.vertices[face.vertices[0]];
             let v1 = stl.vertices[face.vertices[1]];
             let v2 = stl.vertices[face.vertices[2]];
-            mesh.push_tri([v0[0], v0[1], v0[2]], [v1[0], v1[1], v1[2]], [v2[0], v2[1], v2[2]], color);
+            mesh.push_tri(
+                [v0[0], v0[1], v0[2]],
+                [v1[0], v1[1], v1[2]],
+                [v2[0], v2[1], v2[2]],
+                color,
+            );
         }
         return Ok(mesh);
     }

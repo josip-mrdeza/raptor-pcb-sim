@@ -25,7 +25,7 @@ pub fn draw_preferences_modal(app: &mut RaptorApp, ctx: &egui::Context) {
             ScrollArea::vertical().max_height(400.0).show(ui, |ui| match app.prefs_tab {
                 PrefsTab::ThemeColors => draw_theme_colors_tab(app, ui, ctx),
                 PrefsTab::Presets => draw_presets_tab(app, ui, ctx),
-                PrefsTab::ComputeSolver => draw_compute_tab(app, ui),
+                PrefsTab::ComputeSolver => draw_compute_tab(app, ui, ctx),
             });
 
             ui.separator();
@@ -216,7 +216,7 @@ fn draw_presets_tab(app: &mut RaptorApp, ui: &mut Ui, ctx: &egui::Context) {
     });
 }
 
-fn draw_compute_tab(app: &mut RaptorApp, ui: &mut Ui) {
+fn draw_compute_tab(app: &mut RaptorApp, ui: &mut Ui, ctx: &egui::Context) {
     ui.horizontal(|ui| {
         ui.label("Compute Backend:");
         egui::ComboBox::from_id_salt("backend_pref")
@@ -242,7 +242,17 @@ fn draw_compute_tab(app: &mut RaptorApp, ui: &mut Ui) {
     );
 
     ui.add(egui::Slider::new(&mut app.prefs.vram_budget_pct, 10..=90).text("VRAM Cap [%]"));
-    ui.add(egui::Slider::new(&mut app.prefs.sim_defaults.cell_size_mm, 0.2..=2.0).text("Grid Cell [mm]"));
+    ui.add(egui::Slider::new(&mut app.prefs.sim_defaults.cell_size_mm, 0.05..=2.0).text("Grid Cell [mm]"));
+    if let Some(proj) = &app.project {
+        let (mn, mx) = proj.board_bounds_mm();
+        let dx = app.prefs.sim_defaults.cell_size_mm.max(0.05);
+        let nx = ((mx[0] - mn[0]) / dx).ceil() as usize;
+        let ny = ((mx[1] - mn[1]) / dx).ceil() as usize;
+        let nl = proj.copper_layer_count().max(1);
+        ui.label(
+            RichText::new(format!("Est. Grid: {nx}×{ny}×{nl} ({} cells)", nx * ny * nl)).small(),
+        );
+    }
     ui.add(egui::Slider::new(&mut app.prefs.sim_defaults.thermal_duration_s, 2.0..=180.0).text("Thermal Duration [s]"));
     ui.add(egui::Slider::new(&mut app.prefs.sim_defaults.thermal_ambient_c, -20.0..=85.0).text("Ambient [°C]"));
     ui.add(egui::Slider::new(&mut app.prefs.sim_defaults.sample_interval_s, 0.1..=5.0).text("Graph Sample dt [s]"));
@@ -251,8 +261,37 @@ fn draw_compute_tab(app: &mut RaptorApp, ui: &mut Ui) {
         "2-Way Electro-Thermal Coupling (σ(T))",
     );
     ui.separator();
-    ui.label(RichText::new("KiCad 10 3D Model Search Paths").strong());
-    for p in &mut app.prefs.kicad_3d_search_paths {
-        ui.text_edit_singleline(p);
+    ui.label(RichText::new("KiCad 3D Model Search Paths").strong());
+    let mut del_idx = None;
+    for (idx, p) in app.prefs.kicad_3d_search_paths.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(p);
+            if ui.small_button("×").clicked() {
+                del_idx = Some(idx);
+            }
+        });
     }
+    if let Some(i) = del_idx {
+        app.prefs.kicad_3d_search_paths.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui.small_button("+ Add Path").clicked() {
+            app.prefs.kicad_3d_search_paths.push(String::new());
+        }
+        if ui.small_button("Browse Folder…").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            app.prefs
+                .kicad_3d_search_paths
+                .push(dir.to_string_lossy().to_string());
+        }
+        if ui.small_button("Auto-Detect KiCad").clicked() {
+            let found = pcb_core::discover_kicad_3d_search_paths();
+            app.status_msg = format!("Discovered {} KiCad 3D search path(s).", found.len());
+            app.prefs.kicad_3d_search_paths = found;
+        }
+        if ui.small_button("Rebuild 3D").clicked() {
+            app.rebuild_scene(ctx);
+        }
+    });
 }

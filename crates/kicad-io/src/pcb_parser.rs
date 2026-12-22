@@ -210,17 +210,23 @@ pub fn parse_kicad_pcb_str(
         }
     }
 
-    // 9. Parse copper zones.
-    for (idx, zone_node) in root.children_with_tag("zone").enumerate() {
+    // 9. Parse copper zones (grouping multi-layer filled_polygons by layer).
+    let mut next_zone_id = 1u32;
+    for zone_node in root.children_with_tag("zone") {
         let net_id = zone_node
             .child_arg_text("net")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let net_name = zone_node
+        let raw_net_name = zone_node
             .child_arg_text("net_name")
             .unwrap_or("")
             .to_string();
-        let layer_name = zone_node
+        let net_name = if raw_net_name.is_empty() && net_id != 0 {
+            project.net_name(net_id).to_string()
+        } else {
+            raw_net_name
+        };
+        let default_layer = zone_node
             .child_arg_text("layer")
             .or_else(|| {
                 zone_node
@@ -232,30 +238,52 @@ pub fn parse_kicad_pcb_str(
             .unwrap_or("F.Cu")
             .to_string();
         let is_keepout = zone_node.find_child("keepout").is_some();
+        let uuid = zone_node.child_arg_text("uuid").unwrap_or("").to_string();
 
         let outline = zone_node
             .find_child("polygon")
             .map(parse_pts_xy)
             .unwrap_or_default();
 
-        let mut filled_polygons = Vec::new();
+        let mut by_layer: BTreeMap<String, Vec<Vec<[f32; 2]>>> = BTreeMap::new();
         for filled in zone_node.children_with_tag("filled_polygon") {
             let poly = parse_pts_xy(filled);
             if poly.len() >= 3 {
-                filled_polygons.push(poly);
+                let fl = filled
+                    .child_arg_text("layer")
+                    .unwrap_or(&default_layer)
+                    .to_string();
+                by_layer.entry(fl).or_default().push(poly);
             }
         }
 
-        project.zones.push(CopperZone {
-            id: idx as u32 + 1,
-            uuid: zone_node.child_arg_text("uuid").unwrap_or("").to_string(),
-            net_id,
-            net_name,
-            layer_name,
-            is_keepout,
-            outline,
-            filled_polygons,
-        });
+        if by_layer.is_empty() {
+            project.zones.push(CopperZone {
+                id: next_zone_id,
+                uuid,
+                net_id,
+                net_name,
+                layer_name: default_layer,
+                is_keepout,
+                outline,
+                filled_polygons: Vec::new(),
+            });
+            next_zone_id += 1;
+        } else {
+            for (layer_name, filled_polygons) in by_layer {
+                project.zones.push(CopperZone {
+                    id: next_zone_id,
+                    uuid: uuid.clone(),
+                    net_id,
+                    net_name: net_name.clone(),
+                    layer_name,
+                    is_keepout,
+                    outline: outline.clone(),
+                    filled_polygons,
+                });
+                next_zone_id += 1;
+            }
+        }
     }
 
     // Fallback outline if Edge.Cuts was empty.
@@ -494,9 +522,18 @@ fn parse_footprint(fp_node: &SExpr, fp_id: u32, next_pad_id: &mut u32) -> (Footp
                 })
                 .unwrap_or(default)
         };
+        // Check for legacy KiCad 5 `(at (xyz ...))` (in inches -> convert to mm) when `(offset ...)` is absent.
+        let offset_mm = if m.find_child("offset").is_some() {
+            xyz("offset", [0.0, 0.0, 0.0])
+        } else if m.find_child("at").is_some() {
+            let v = xyz("at", [0.0, 0.0, 0.0]);
+            [v[0] * 25.4, v[1] * 25.4, v[2] * 25.4]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
         model_refs.push(ModelRef {
             path: path.to_string(),
-            offset_mm: xyz("offset", [0.0, 0.0, 0.0]),
+            offset_mm,
             scale: xyz("scale", [1.0, 1.0, 1.0]),
             rotate_deg: xyz("rotate", [0.0, 0.0, 0.0]),
         });
