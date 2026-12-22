@@ -1,1 +1,33 @@
-//! Core data model, materials, probes, color schema, and preferences for Raptor PCB Simulator.
+//! Core canonical PCB data model, engineering materials, boundary conditions,
+//! spatial probes, LTTB downsampling, editable hex color schemas, cooperative
+//! cancellation primitives, and portable JSON preferences/presets.
+
+pub mod boundary;
+pub mod cancel;
+pub mod color;
+pub mod materials;
+pub mod model;
+pub mod prefs;
+pub mod probe;
+pub mod selection;
+
+pub use boundary::{
+    BoundaryConditions, CurrentLoad, LoadWaveform, ThermalEnvironment, VoltageSource,
+};
+pub use cancel::{CancellationToken, CancelledError, JobProgress};
+pub use color::{ColormapKind, HexColor, UiColorSchema, sample_colormap};
+pub use materials::{Material, MaterialId, MaterialLibrary};
+pub use model::{
+    BoardOutline, CopperZone, EmbeddedAsset, Footprint, LayerKind, ModelRef, ModelSource, Net,
+    NetClassHint, Pad, PadKind, PadShape, PcbProject, Stackup, StackupLayer, TraceArc,
+    TraceSegment, Via,
+};
+pub use prefs::{
+    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings, load_preferences,
+    resolve_presets_path, save_preferences_atomic,
+};
+pub use probe::{
+    FieldQuantity, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer, downsample_lttb,
+    export_csv,
+};
+pub use selection::{ElementId, ElementMetrics};
