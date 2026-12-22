@@ -240,3 +240,50 @@ fn test_parse_kicad10_string_nets_layer_order_and_bms_rails() {
         .expect("+BATT voltage source");
     assert!((vs_batt.voltage_v - 16.8).abs() < 1e-3);
 }
+
+#[test]
+fn test_auto_discover_schematic_same_dir_and_hierarchical_subsheets() {
+    let tmp = std::env::temp_dir().join("raptor_kicad_io_autosch_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let pcb_path = tmp.join("board_rev_a.kicad_pcb");
+    std::fs::write(&pcb_path, "(kicad_pcb (version 20260101))").expect("write pcb");
+
+    let root_sch = r#"(kicad_sch
+      (version 20260101)
+      (symbol (lib_id "Device:L") (at 10 10 0) (unit 1)
+        (property "Reference" "L1" (at 0 0 0))
+        (property "Value" "10uH" (at 0 0 0))
+        (property "DCR" "25mR" (at 0 0 0))
+      )
+      (sheet (at 20 20) (size 20 10)
+        (property "Sheetname" "Power" (at 20 19 0))
+        (property "Sheetfile" "power_stage.kicad_sch" (at 20 31 0))
+      )
+    )"#;
+    let sub_sch = r#"(kicad_sch
+      (version 20260101)
+      (symbol (lib_id "Device:C_Polarized") (at 10 10 0) (unit 1)
+        (property "Reference" "C1" (at 0 0 0))
+        (property "Value" "470uF_16V" (at 0 0 0))
+        (property "ESR" "60mR" (at 0 0 0))
+      )
+    )"#;
+    std::fs::write(tmp.join("root_project.kicad_sch"), root_sch).expect("write root sch");
+    std::fs::write(tmp.join("power_stage.kicad_sch"), sub_sch).expect("write sub sch");
+
+    let found = crate::discover_and_load_schematics_for_pcb(&pcb_path, &CancellationToken::new())
+        .expect("discover")
+        .expect("should find root + sub-sheet");
+    let (doc, files) = found;
+    assert_eq!(files.len(), 2, "expected root + child sub-sheet, got {files:?}");
+    let l1 = doc.symbols.iter().find(|s| s.reference == "L1").expect("L1");
+    let c1 = doc.symbols.iter().find(|s| s.reference == "C1").expect("C1");
+    assert_eq!(l1.lib_id, "Device:L");
+    assert_eq!(l1.properties.get("DCR").map(String::as_str), Some("25mR"));
+    assert_eq!(c1.lib_id, "Device:C_Polarized");
+    assert_eq!(c1.properties.get("ESR").map(String::as_str), Some("60mR"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

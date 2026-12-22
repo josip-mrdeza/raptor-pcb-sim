@@ -749,6 +749,7 @@ fn parse_footprint(
         reference,
         value,
         library_id,
+        symbol_lib_id: None,
         layer_name,
         pos_mm,
         rotation_deg: frot,
