@@ -31,6 +31,12 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - 3-tier parallel (`rayon`) component assembly with GPU instancing deduplication: (1) embedded/local `.wrl` (built-in VRML 2.0 parser), `.glb`/`.gltf`, `.obj`, `.stl`; (2) parametric IPC-7351 procedural packages (SMD passives, SOIC/QFP/QFN, DPAK/TO-252, inductors, electrolytic caps, terminal blocks); (3) courtyard proxy fallback.
 - AABB BVH ray picker (`BvhPicker`) with semantic priority ordering for component/via/pad/trace/zone selection cycling.
 
+### `sim-engine` — Compute Backend & Multilayer Grid (`feat/sim-engine`)
+- Portable `ComputeContext` wrapping a headless `wgpu` WGSL compute device (DX12/Vulkan/Metal) with automatic multithreaded `rayon` CPU fallback and a feature-gated `cuda` stub (`--features cuda`) for Phase 3.
+- `VramBudget` upfront memory guard (default 70% cap) with automatic grid coarsening warnings so consumer GPUs never OOM.
+- Parallel 2.5D multi-layer PCB rasterizer (`SimGrid`) preserving copper layer Z positions, sub-grid trace width scaling, hollow plated via barrel conductance, and boundary condition / TDP mapping.
+- Strict radius-filtered `evaluate_probes` supporting `LayerDisk` (no cross-layer bleed) and `Sphere3D`, bilinear sub-cell interpolation, and `PeakMax`/`Mean`/`Min`/`RMS`/`IntegralFlux` reductions.
+
 ## Workspace Layout
 
 | Crate | Responsibility |

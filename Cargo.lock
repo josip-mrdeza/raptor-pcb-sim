@@ -3270,6 +3270,7 @@ dependencies = [
  "pcb-core",
  "pollster",
  "rayon",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",

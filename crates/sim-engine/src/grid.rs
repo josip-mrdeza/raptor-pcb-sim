@@ -1,0 +1,610 @@
+use crate::SimError;
+use crate::backend::VramBudget;
+use pcb_core::{CancellationToken, ElementId, MaterialLibrary, PcbProject};
+use rayon::prelude::*;
+
+/// Sparse vertical link representing a plated copper via barrel connecting two copper layers.
+#[derive(Debug, Clone, Copy)]
+pub struct ViaLink {
+    /// Source cell index in flat `[layer][y][x]` array.
+    pub cell_a: u32,
+    /// Destination cell index in flat `[layer][y][x]` array.
+    pub cell_b: u32,
+    /// Electrical conductance [S] at 20 °C.
+    pub g_elec_s: f32,
+    /// Thermal conductance [W/K].
+    pub g_therm_wk: f32,
+    pub via_id: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BoundaryNodeLists {
+    /// `(cell_idx, voltage_v)` Dirichlet voltage anchors.
+    pub dirichlet_cells: Vec<(u32, f32)>,
+    /// `(cell_idx, current_a, net_id, load_idx)` Neumann current injections (negative = sink).
+    pub current_injections: Vec<(u32, f32, u32, usize)>,
+    /// Per-cell component TDP power injection [W].
+    pub component_power_w: Vec<f32>,
+}
+
+/// 2.5D multi-layer structured PCB simulation grid (`[layer * nx * ny + y * nx + x]`).
+#[derive(Debug, Clone)]
+pub struct SimGrid {
+    pub nx: usize,
+    pub ny: usize,
+    pub num_layers: usize,
+    pub origin_mm: [f32; 2],
+    pub cell_size_mm: f32,
+    pub cell_size_m: f32,
+    /// Z center height [mm] of each copper layer (ordered top-to-bottom: 0 = F.Cu).
+    pub layer_z_mm: Vec<f32>,
+    pub layer_names: Vec<String>,
+    /// Effective dielectric thickness [m] between copper layer `l` and `l+1`.
+    pub dz_m: Vec<f32>,
+    /// Per-cell copper presence (`1` = copper, `0` = dielectric/empty).
+    pub copper_mask: Vec<u8>,
+    /// Per-cell net ID (`0` = unassigned/dielectric).
+    pub net_id: Vec<u32>,
+    /// Per-cell copper thickness [m] (`0` where non-copper).
+    pub cu_thickness_m: Vec<f32>,
+    /// Owning CAD element for direct click-back & hotpath attribution.
+    pub owner_element: Vec<Option<ElementId>>,
+    /// Per-layer dielectric background thickness [m] assigned to thermal mass & FR-4 conduction.
+    pub layer_fr4_thickness_m: Vec<f32>,
+    pub via_links: Vec<ViaLink>,
+    pub boundaries: BoundaryNodeLists,
+    pub warnings: Vec<String>,
+    /// Base copper conductivity at 20 °C [S/m].
+    pub sigma_cu_20: f32,
+    /// Copper temperature coefficient of resistance [1/K].
+    pub alpha_cu: f32,
+    /// Base copper thermal conductivity [W/(m·K)].
+    pub k_cu: f32,
+    pub rho_cp_cu: f32,
+    pub k_fr4_xy: f32,
+    pub k_fr4_z: f32,
+    pub rho_cp_fr4: f32,
+}
+
+impl SimGrid {
+    #[inline]
+    pub fn cell_count(&self) -> usize {
+        self.nx * self.ny * self.num_layers
+    }
+
+    #[inline]
+    pub fn idx(&self, layer: usize, x: usize, y: usize) -> usize {
+        layer * self.nx * self.ny + y * self.nx + x
+    }
+
+    #[inline]
+    pub fn cell_center_mm(&self, layer: usize, x: usize, y: usize) -> [f32; 3] {
+        [
+            self.origin_mm[0] + (x as f32 + 0.5) * self.cell_size_mm,
+            self.origin_mm[1] + (y as f32 + 0.5) * self.cell_size_mm,
+            self.layer_z_mm[layer],
+        ]
+    }
+
+    /// Builds a 2.5D multi-layer grid from `project` with automatic VRAM budget guard.
+    pub fn build(
+        project: &PcbProject,
+        materials: &MaterialLibrary,
+        requested_cell_mm: f32,
+        vram_budget: VramBudget,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SimError> {
+        cancel.check()?;
+        let (min_xy, max_xy) = project.board_bounds_mm();
+        let width_mm = (max_xy[0] - min_xy[0]).max(1.0);
+        let height_mm = (max_xy[1] - min_xy[1]).max(1.0);
+
+        let copper_layers = project.stackup.copper_layers();
+        let num_layers = copper_layers.len().max(1);
+        let mut warnings = Vec::new();
+
+        let mut cell_mm = requested_cell_mm.clamp(0.1, 5.0);
+        let mut nx = (width_mm / cell_mm).ceil().max(4.0) as usize;
+        let mut ny = (height_mm / cell_mm).ceil().max(4.0) as usize;
+
+        // Auto-coarsen if grid would exceed VRAM budget (or sane cap for responsive Phase 1).
+        while vram_budget.check(nx, ny, num_layers).is_err() || nx * ny * num_layers > 2_500_000 {
+            if cell_mm >= 5.0 {
+                return Err(SimError::VramExceeded {
+                    estimated_mb: VramBudget::estimate_bytes(nx, ny, num_layers) as f64
+                        / (1024.0 * 1024.0),
+                    budget_mb: vram_budget.budget_bytes as f64 / (1024.0 * 1024.0),
+                });
+            }
+            cell_mm *= 1.4;
+            nx = (width_mm / cell_mm).ceil().max(4.0) as usize;
+            ny = (height_mm / cell_mm).ceil().max(4.0) as usize;
+        }
+        if (cell_mm - requested_cell_mm).abs() > 0.01 {
+            warnings.push(format!(
+                "Grid coarsened from {requested_cell_mm:.2} mm to {cell_mm:.2} mm ({nx}×{ny}×{num_layers}) to fit VRAM budget."
+            ));
+        }
+
+        let cu = materials.copper();
+        let fr4 = materials.dielectric("fr4");
+
+        let layer_z_mm: Vec<f32> = if copper_layers.is_empty() {
+            vec![project.stackup.total_thickness_mm * 0.5]
+        } else {
+            copper_layers
+                .iter()
+                .map(|l| 0.5 * (l.z_bottom_mm + l.z_top_mm))
+                .collect()
+        };
+        let layer_names: Vec<String> = if copper_layers.is_empty() {
+            vec!["F.Cu".to_string()]
+        } else {
+            copper_layers.iter().map(|l| l.name.clone()).collect()
+        };
+        let layer_cu_t_m: Vec<f32> = if copper_layers.is_empty() {
+            vec![0.035e-3]
+        } else {
+            copper_layers
+                .iter()
+                .map(|l| l.thickness_mm.max(0.01) * 1e-3)
+                .collect()
+        };
+
+        let mut dz_m = Vec::with_capacity(num_layers.saturating_sub(1));
+        for l in 0..num_layers.saturating_sub(1) {
+            dz_m.push(((layer_z_mm[l] - layer_z_mm[l + 1]).abs().max(0.05)) * 1e-3);
+        }
+        let total_t_m = project.stackup.total_thickness_mm.max(0.4) * 1e-3;
+        let layer_fr4_thickness_m = vec![total_t_m / num_layers as f32; num_layers];
+
+        let total_cells = nx * ny * num_layers;
+        let mut copper_mask = vec![0u8; total_cells];
+        let mut net_id = vec![0u32; total_cells];
+        let mut cu_thickness_m = vec![0.0f32; total_cells];
+        let mut owner_element = vec![None; total_cells];
+
+        let layer_idx_of = |name: &str| -> Option<usize> {
+            layer_names.iter().position(|n| n == name)
+        };
+
+        // Rasterize layers in parallel.
+        let plane_size = nx * ny;
+        let per_layer: Result<Vec<_>, SimError> = (0..num_layers)
+            .into_par_iter()
+            .map(|l| {
+                cancel.check()?;
+                let lname = &layer_names[l];
+                let cu_t = layer_cu_t_m[l];
+                let mut mask = vec![0u8; plane_size];
+                let mut nets = vec![0u32; plane_size];
+                let mut thick = vec![0.0f32; plane_size];
+                let mut owners = vec![None; plane_size];
+
+                // 1. Zones
+                for zone in &project.zones {
+                    if zone.is_keepout || &zone.layer_name != lname {
+                        continue;
+                    }
+                    let polys = if !zone.filled_polygons.is_empty() {
+                        &zone.filled_polygons
+                    } else if zone.outline.len() >= 3 {
+                        std::slice::from_ref(&zone.outline)
+                    } else {
+                        continue;
+                    };
+                    for poly in polys {
+                        rasterize_polygon(
+                            poly,
+                            min_xy,
+                            cell_mm,
+                            nx,
+                            ny,
+                            zone.net_id,
+                            cu_t,
+                            ElementId::Zone(zone.id),
+                            &mut mask,
+                            &mut nets,
+                            &mut thick,
+                            &mut owners,
+                        );
+                    }
+                }
+
+                // 2. Segments (always overwrite zone fill so narrow traces preserve exact ownership)
+                for seg in &project.segments {
+                    if &seg.layer_name != lname {
+                        continue;
+                    }
+                    rasterize_capsule(
+                        seg.start_mm,
+                        seg.end_mm,
+                        seg.width_mm,
+                        min_xy,
+                        cell_mm,
+                        nx,
+                        ny,
+                        seg.net_id,
+                        cu_t,
+                        ElementId::Segment(seg.id),
+                        &mut mask,
+                        &mut nets,
+                        &mut thick,
+                        &mut owners,
+                    );
+                }
+
+                // 3. Pads
+                for pad in &project.pads {
+                    let on_layer = pad.layers.iter().any(|pl| pl == "*.Cu" || pl == lname);
+                    if !on_layer || pad.kind == pcb_core::PadKind::NpThruHole {
+                        continue;
+                    }
+                    rasterize_pad(
+                        pad.pos_mm,
+                        pad.size_mm,
+                        min_xy,
+                        cell_mm,
+                        nx,
+                        ny,
+                        pad.net_id,
+                        cu_t,
+                        ElementId::Pad(pad.id),
+                        &mut mask,
+                        &mut nets,
+                        &mut thick,
+                        &mut owners,
+                    );
+                }
+
+                // 4. Vias (ensure annular ring is copper on spanned layers)
+                for via in &project.vias {
+                    let la = layer_idx_of(&via.start_layer).unwrap_or(0);
+                    let lb = layer_idx_of(&via.end_layer).unwrap_or(num_layers - 1);
+                    let (lo, hi) = (la.min(lb), la.max(lb));
+                    if l >= lo && l <= hi {
+                        rasterize_capsule(
+                            via.pos_mm,
+                            via.pos_mm,
+                            via.size_mm.max(cell_mm * 0.9),
+                            min_xy,
+                            cell_mm,
+                            nx,
+                            ny,
+                            via.net_id,
+                            cu_t,
+                            ElementId::Via(via.id),
+                            &mut mask,
+                            &mut nets,
+                            &mut thick,
+                            &mut owners,
+                        );
+                    }
+                }
+
+                Ok((l, mask, nets, thick, owners))
+            })
+            .collect();
+
+        for (l, mask, nets, thick, owners) in per_layer? {
+            let start = l * plane_size;
+            copper_mask[start..start + plane_size].copy_from_slice(&mask);
+            net_id[start..start + plane_size].copy_from_slice(&nets);
+            cu_thickness_m[start..start + plane_size].copy_from_slice(&thick);
+            owner_element[start..start + plane_size].copy_from_slice(&owners);
+        }
+
+        // Build vertical via links (hollow plated barrel conductance between adjacent layers on same net).
+        let mut via_links = Vec::new();
+        for via in &project.vias {
+            let cx = ((via.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+            let cy = ((via.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+            if cx < 0 || cy < 0 || cx >= nx as isize || cy >= ny as isize {
+                continue;
+            }
+            let (ux, uy) = (cx as usize, cy as usize);
+            let la = layer_idx_of(&via.start_layer).unwrap_or(0);
+            let lb = layer_idx_of(&via.end_layer).unwrap_or(num_layers - 1);
+            let (lo, hi) = (la.min(lb), la.max(lb));
+
+            let d_drill = (via.drill_mm.max(0.1)) * 1e-3;
+            let t_plate = (via.plating_thickness_mm.max(0.015)) * 1e-3;
+            let area_barrel = std::f64::consts::PI * (d_drill * t_plate + t_plate * t_plate) as f64;
+            let max_area = std::f64::consts::FRAC_PI_4 * (d_drill * d_drill) as f64;
+            let eff_area = area_barrel.min(max_area.max(area_barrel));
+
+            for (l, &dz_val) in dz_m.iter().enumerate().take(hi).skip(lo) {
+                let dz = dz_val as f64;
+                let a = (l * plane_size + uy * nx + ux) as u32;
+                let b = ((l + 1) * plane_size + uy * nx + ux) as u32;
+                let g_elec = (cu.electrical_conductivity_s_m * eff_area / dz) as f32;
+                let g_therm = (cu.thermal_k_z * eff_area / dz) as f32;
+                via_links.push(ViaLink {
+                    cell_a: a,
+                    cell_b: b,
+                    g_elec_s: g_elec,
+                    g_therm_wk: g_therm,
+                    via_id: via.id,
+                });
+            }
+        }
+
+        // Thru-hole pads also act as conductive barrels connecting all spanned copper layers!
+        for pad in &project.pads {
+            if pad.kind != pcb_core::PadKind::ThruHole {
+                continue;
+            }
+            let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+            let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+            if cx < 0 || cy < 0 || cx >= nx as isize || cy >= ny as isize {
+                continue;
+            }
+            let (ux, uy) = (cx as usize, cy as usize);
+            let d_drill = pad.drill_mm.unwrap_or(0.8).max(0.2) * 1e-3;
+            let t_plate = 0.030e-3;
+            let eff_area = std::f64::consts::PI * (d_drill * t_plate + t_plate * t_plate) as f64;
+            for (l, &dz_val) in dz_m.iter().enumerate().take(num_layers.saturating_sub(1)) {
+                let dz = dz_val as f64;
+                let a = (l * plane_size + uy * nx + ux) as u32;
+                let b = ((l + 1) * plane_size + uy * nx + ux) as u32;
+                via_links.push(ViaLink {
+                    cell_a: a,
+                    cell_b: b,
+                    g_elec_s: (cu.electrical_conductivity_s_m * eff_area / dz) as f32,
+                    g_therm_wk: (cu.thermal_k_z * eff_area / dz) as f32,
+                    via_id: 0,
+                });
+            }
+        }
+
+        // Map boundary conditions onto grid cells.
+        let mut boundaries = BoundaryNodeLists {
+            component_power_w: vec![0.0; total_cells],
+            ..Default::default()
+        };
+
+        let find_pad_cell = |pad_id: u32| -> Option<u32> {
+            let pad = project.pads.iter().find(|p| p.id == pad_id)?;
+            let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+            let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+            if cx < 0 || cy < 0 || cx >= nx as isize || cy >= ny as isize {
+                return None;
+            }
+            let l = pad
+                .layers
+                .iter()
+                .find_map(|ln| layer_idx_of(ln))
+                .unwrap_or(0);
+            Some((l * plane_size + cy as usize * nx + cx as usize) as u32)
+        };
+
+        for vs in &project.boundary_conditions.voltage_sources {
+            let cell = vs
+                .pad_id
+                .and_then(find_pad_cell)
+                .or_else(|| {
+                    (0..total_cells).find(|&i| copper_mask[i] != 0 && net_id[i] == vs.net_id).map(|i| i as u32)
+                });
+            if let Some(c) = cell {
+                boundaries.dirichlet_cells.push((c, vs.voltage_v));
+            }
+        }
+
+        for (load_idx, ld) in project.boundary_conditions.current_loads.iter().enumerate() {
+            if let Some(c) = ld.pad_id.and_then(find_pad_cell) {
+                // Positive load current sinks out of the rail -> negative KCL injection.
+                boundaries
+                    .current_injections
+                    .push((c, -ld.current_a, ld.net_id, load_idx));
+            }
+        }
+
+        // Distribute each component's TDP power across the footprint's body area on its mounted layer.
+        for fp in &project.footprints {
+            if fp.power_dissipation_w <= 1e-6 || fp.dnp {
+                continue;
+            }
+            let l = layer_idx_of(&fp.layer_name).unwrap_or(0);
+            let (hx, hy) = fp
+                .courtyard_local_mm
+                .map(|(mn, mx)| (0.38 * (mx[0] - mn[0]).max(1.0), 0.38 * (mx[1] - mn[1]).max(1.0)))
+                .unwrap_or((1.5, 1.5));
+            let x0 = ((fp.pos_mm[0] - hx - min_xy[0]) / cell_mm).floor().max(0.0) as usize;
+            let x1 = ((fp.pos_mm[0] + hx - min_xy[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
+            let y0 = ((fp.pos_mm[1] - hy - min_xy[1]) / cell_mm).floor().max(0.0) as usize;
+            let y1 = ((fp.pos_mm[1] + hy - min_xy[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+            let count = ((x1 - x0 + 1) * (y1 - y0 + 1)).max(1) as f32;
+            let p_per_cell = fp.power_dissipation_w / count;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let idx = l * plane_size + y * nx + x;
+                    boundaries.component_power_w[idx] += p_per_cell;
+                }
+            }
+        }
+
+        Ok(Self {
+            nx,
+            ny,
+            num_layers,
+            origin_mm: min_xy,
+            cell_size_mm: cell_mm,
+            cell_size_m: cell_mm * 1e-3,
+            layer_z_mm,
+            layer_names,
+            dz_m,
+            copper_mask,
+            net_id,
+            cu_thickness_m,
+            owner_element,
+            layer_fr4_thickness_m,
+            via_links,
+            boundaries,
+            warnings,
+            sigma_cu_20: cu.electrical_conductivity_s_m as f32,
+            alpha_cu: cu.temp_coeff_per_k as f32,
+            k_cu: cu.thermal_k_xy as f32,
+            rho_cp_cu: (cu.density_kg_m3 * cu.specific_heat_j_kgk) as f32,
+            k_fr4_xy: fr4.thermal_k_xy as f32,
+            k_fr4_z: fr4.thermal_k_z as f32,
+            rho_cp_fr4: (fr4.density_kg_m3 * fr4.specific_heat_j_kgk) as f32,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_capsule(
+    a: [f32; 2],
+    b: [f32; 2],
+    width_mm: f32,
+    origin: [f32; 2],
+    cell_mm: f32,
+    nx: usize,
+    ny: usize,
+    net: u32,
+    cu_t: f32,
+    owner: ElementId,
+    mask: &mut [u8],
+    nets: &mut [u32],
+    thick: &mut [f32],
+    owners: &mut [Option<ElementId>],
+) {
+    // Ensure thin traces are always at least ~0.55 cell half-width so rasterized connectivity never breaks.
+    let r = (width_mm * 0.5).max(cell_mm * 0.55);
+    let r2 = r * r;
+    let min_x = a[0].min(b[0]) - r;
+    let max_x = a[0].max(b[0]) + r;
+    let min_y = a[1].min(b[1]) - r;
+    let max_y = a[1].max(b[1]) + r;
+
+    let ix0 = ((min_x - origin[0]) / cell_mm).floor().max(0.0) as usize;
+    let ix1 = ((max_x - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
+    let iy0 = ((min_y - origin[1]) / cell_mm).floor().max(0.0) as usize;
+    let iy1 = ((max_y - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let ab2 = abx * abx + aby * aby;
+
+    for iy in iy0..=iy1 {
+        let py = origin[1] + (iy as f32 + 0.5) * cell_mm;
+        for ix in ix0..=ix1 {
+            let px = origin[0] + (ix as f32 + 0.5) * cell_mm;
+            let t = if ab2 > 1e-8 {
+                (((px - a[0]) * abx + (py - a[1]) * aby) / ab2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - (a[0] + t * abx);
+            let dy = py - (a[1] + t * aby);
+            if dx * dx + dy * dy <= r2 {
+                let idx = iy * nx + ix;
+                mask[idx] = 1;
+                nets[idx] = net;
+                // Record effective width-ratio thickness scaling for sub-grid narrow traces so resistance stays realistic!
+                let eff_scale = if width_mm < cell_mm {
+                    (width_mm / cell_mm).clamp(0.15, 1.0)
+                } else {
+                    1.0
+                };
+                thick[idx] = cu_t * eff_scale;
+                owners[idx] = Some(owner);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_pad(
+    center: [f32; 2],
+    size: [f32; 2],
+    origin: [f32; 2],
+    cell_mm: f32,
+    nx: usize,
+    ny: usize,
+    net: u32,
+    cu_t: f32,
+    owner: ElementId,
+    mask: &mut [u8],
+    nets: &mut [u32],
+    thick: &mut [f32],
+    owners: &mut [Option<ElementId>],
+) {
+    let hx = (size[0] * 0.5).max(cell_mm * 0.55);
+    let hy = (size[1] * 0.5).max(cell_mm * 0.55);
+    let ix0 = ((center[0] - hx - origin[0]) / cell_mm).floor().max(0.0) as usize;
+    let ix1 = ((center[0] + hx - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
+    let iy0 = ((center[1] - hy - origin[1]) / cell_mm).floor().max(0.0) as usize;
+    let iy1 = ((center[1] + hy - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+    for iy in iy0..=iy1 {
+        for ix in ix0..=ix1 {
+            let idx = iy * nx + ix;
+            mask[idx] = 1;
+            nets[idx] = net;
+            thick[idx] = cu_t;
+            owners[idx] = Some(owner);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_polygon(
+    poly: &[[f32; 2]],
+    origin: [f32; 2],
+    cell_mm: f32,
+    nx: usize,
+    ny: usize,
+    net: u32,
+    cu_t: f32,
+    owner: ElementId,
+    mask: &mut [u8],
+    nets: &mut [u32],
+    thick: &mut [f32],
+    owners: &mut [Option<ElementId>],
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut mn = [f32::INFINITY; 2];
+    let mut mx = [f32::NEG_INFINITY; 2];
+    for p in poly {
+        mn[0] = mn[0].min(p[0]);
+        mn[1] = mn[1].min(p[1]);
+        mx[0] = mx[0].max(p[0]);
+        mx[1] = mx[1].max(p[1]);
+    }
+    let ix0 = ((mn[0] - origin[0]) / cell_mm).floor().max(0.0) as usize;
+    let ix1 = ((mx[0] - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
+    let iy0 = ((mn[1] - origin[1]) / cell_mm).floor().max(0.0) as usize;
+    let iy1 = ((mx[1] - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+
+    for iy in iy0..=iy1 {
+        let py = origin[1] + (iy as f32 + 0.5) * cell_mm;
+        for ix in ix0..=ix1 {
+            let px = origin[0] + (ix as f32 + 0.5) * cell_mm;
+            if point_in_polygon(px, py, poly) {
+                let idx = iy * nx + ix;
+                mask[idx] = 1;
+                nets[idx] = net;
+                thick[idx] = cu_t;
+                owners[idx] = Some(owner);
+            }
+        }
+    }
+}
+
+fn point_in_polygon(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        let intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
