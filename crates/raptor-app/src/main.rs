@@ -1,6 +1,7 @@
 mod app;
 mod camera;
 mod jobs;
+mod live_sync;
 mod panels;
 mod theme;
 mod viewport_3d;

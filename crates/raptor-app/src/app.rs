@@ -1,16 +1,18 @@
 use crate::camera::{CameraPreset, OrbitCamera};
 use crate::jobs::{JobEvent, JobManager};
+use crate::live_sync::{LiveSyncCommand, spawn_listener};
 use crate::panels::{
     left_hierarchy, preferences_modal, right_inspector, status_bar, top_bar,
 };
 use crate::theme::{apply_theme, hex_to_color32};
 use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, SourceMarker, ViewportGpuState};
+use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
-    AppPreferences, CircuitTimeSeries, ColormapKind, ElementId, ElementMetrics, FieldQuantity,
-    PcbProject, PowerLabelCategory, Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer,
-    classify_power_label, load_preferences, resolve_presets_path, sample_colormap,
-    save_preferences_atomic,
+    AppPreferences, BoundaryConditions, CircuitTimeSeries, ColormapKind, ElementId, ElementMetrics,
+    FieldQuantity, PcbProject, PowerLabelCategory, Probe, ProbeAggregation, ProbeScope,
+    TimeSeriesBuffer, classify_power_label, load_preferences, resolve_presets_path,
+    sample_colormap, save_preferences_atomic,
 };
 use pcb_mesh3d::{AssembledScene, AssemblyOptions};
 use rayon::prelude::*;
@@ -18,6 +20,7 @@ use sim_engine::{ComputeContext, HotpathReport, SimFrameSnapshot, SimGrid, Solve
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 type HeatmapCacheKey = (u64, FieldQuantity, usize, ColormapKind);
 type HeatmapCacheVal = (Arc<HeatmapOverlay>, (f32, f32));
@@ -112,7 +115,16 @@ pub struct RaptorApp {
     pub hierarchy_filter: String,
     pub status_msg: String,
     pub fps_smooth: f32,
-    last_frame_time: std::time::Instant,
+    pub hot_reload_enabled: bool,
+    live_sync_rx: Option<Receiver<LiveSyncCommand>>,
+    pub live_sync_addr: Option<String>,
+    watched_files: HashMap<PathBuf, SystemTime>,
+    last_watch_poll: Instant,
+    pending_hot_reload_preserve_camera: bool,
+    pending_hot_reload_auto_sim: bool,
+    pending_hot_reload_bc: Option<BoundaryConditions>,
+    pending_hot_reload_focus_ref: Option<String>,
+    last_frame_time: Instant,
     did_initial_load: bool,
 }
 
@@ -133,6 +145,10 @@ impl RaptorApp {
         }
 
         let compute = Arc::new(ComputeContext::init(prefs.compute_backend));
+        let (live_sync_addr, live_sync_rx) = match spawn_listener(None, cc.egui_ctx.clone()) {
+            Some((addr, rx)) => (Some(addr.to_string()), Some(rx)),
+            None => (None, None),
+        };
         let status_msg = format!(
             "Ready — {} | Presets: {}",
             compute.short_badge(),
@@ -189,7 +205,16 @@ impl RaptorApp {
             hierarchy_filter: String::new(),
             status_msg,
             fps_smooth: 60.0,
-            last_frame_time: std::time::Instant::now(),
+            hot_reload_enabled: true,
+            live_sync_rx,
+            live_sync_addr,
+            watched_files: HashMap::new(),
+            last_watch_poll: Instant::now(),
+            pending_hot_reload_preserve_camera: false,
+            pending_hot_reload_auto_sim: false,
+            pending_hot_reload_bc: None,
+            pending_hot_reload_focus_ref: None,
+            last_frame_time: Instant::now(),
             did_initial_load: false,
         }
     }
@@ -571,9 +596,10 @@ impl RaptorApp {
         self.heatmap_range = Some((mn, mx));
     }
 
-    fn process_events(&mut self) {
+    fn process_events(&mut self, ctx: &egui::Context) {
         let events = self.jobs.poll_events();
         let mut need_heatmap_refresh = false;
+        let mut trigger_auto_sim = false;
         for ev in events {
             match ev {
                 JobEvent::Progress(p) => {
@@ -584,12 +610,31 @@ impl RaptorApp {
                     scene,
                     grid_hint,
                 } => {
-                    self.status_msg = format!("Loaded '{}' ({grid_hint})", project.name);
-                    self.project = Some(*project);
+                    let preserve_cam = std::mem::take(&mut self.pending_hot_reload_preserve_camera);
+                    let auto_sim = std::mem::take(&mut self.pending_hot_reload_auto_sim);
+                    let pending_bc = self.pending_hot_reload_bc.take();
+                    let focus_ref = self.pending_hot_reload_focus_ref.take();
+
+                    let mut proj = *project;
+                    if let Some(bc) = pending_bc {
+                        proj.boundary_conditions = bc;
+                    }
+                    self.record_watched_files(&proj);
+                    self.status_msg = if preserve_cam {
+                        format!("Hot-reloaded '{}' ({grid_hint})", proj.name)
+                    } else {
+                        format!("Loaded '{}' ({grid_hint})", proj.name)
+                    };
+                    let focus_eid = focus_ref
+                        .as_deref()
+                        .and_then(|r| proj.footprint_by_ref(r))
+                        .map(|fp| ElementId::Footprint(fp.id));
+                    self.project = Some(proj);
                     self.scene = scene;
                     self.scene_version += 1;
                     self.sim_grid = None;
                     self.cached_sim_grid = None;
+                    self.sim_result_cache.clear();
                     self.active_sim_geo_key = None;
                     self.active_sim_cache_key = None;
                     self.last_snapshot = None;
@@ -604,8 +649,16 @@ impl RaptorApp {
                     self.element_metrics.clear();
                     self.time_series.clear();
                     self.circuit_ts = Arc::new(CircuitTimeSeries::default());
-                    self.seed_default_probes();
-                    self.apply_camera_preset(CameraPreset::Iso);
+                    if !preserve_cam {
+                        self.seed_default_probes();
+                        self.apply_camera_preset(CameraPreset::Iso);
+                    }
+                    if let Some(eid) = focus_eid {
+                        self.selected = Some(eid);
+                    }
+                    if auto_sim {
+                        trigger_auto_sim = true;
+                    }
                 }
                 JobEvent::SceneRebuilt { scene } => {
                     if let Some(proj) = self.project.as_mut() {
@@ -681,6 +734,146 @@ impl RaptorApp {
         }
         if need_heatmap_refresh {
             self.refresh_heatmap_texture();
+        }
+        if trigger_auto_sim && self.project.is_some() {
+            self.start_simulation(ctx);
+        }
+    }
+
+    fn record_watched_files(&mut self, proj: &PcbProject) {
+        self.watched_files.clear();
+        let mut track = |p: &PathBuf| {
+            if let Ok(mt) = std::fs::metadata(p).and_then(|m| m.modified()) {
+                self.watched_files.insert(p.clone(), mt);
+            }
+        };
+        if let Some(pcb) = &proj.source_pcb_path {
+            track(pcb);
+            if let Some(dir) = pcb.parent()
+                && let Ok(entries) = std::fs::read_dir(dir)
+            {
+                for ent in entries.flatten() {
+                    let ep = ent.path();
+                    if ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"))
+                    {
+                        track(&ep);
+                    }
+                }
+            }
+        }
+        if let Some(sch) = &proj.source_sch_path {
+            track(sch);
+        }
+    }
+
+    fn process_live_sync_and_watch(&mut self, ctx: &egui::Context) {
+        // 1. Drain commands pushed by `raptor-mcp` over loopback HTTP.
+        let mut cmds = Vec::new();
+        if let Some(rx) = &self.live_sync_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            if let Some(field_str) = cmd.active_field.as_deref() {
+                let qty = match field_str.trim().to_ascii_lowercase().as_str() {
+                    "temp_c" | "temperature" | "temp" => Some(FieldQuantity::TemperatureC),
+                    "voltage_v" | "voltage" => Some(FieldQuantity::VoltageV),
+                    "drop_mv" | "voltage_drop_mv" => Some(FieldQuantity::VoltageDropMv),
+                    "current_a" | "current" => Some(FieldQuantity::CurrentA),
+                    "j_a_mm2" | "current_density" => Some(FieldQuantity::CurrentDensityAMm2),
+                    "power_mw_mm3" | "power_density" => Some(FieldQuantity::PowerDensityMwMm3),
+                    _ => None,
+                };
+                if let Some(q) = qty {
+                    self.active_field = q;
+                    self.refresh_heatmap_texture();
+                }
+            }
+            let same_board = match (&cmd.pcb_path, self.project.as_ref().and_then(|p| p.source_pcb_path.as_ref())) {
+                (Some(req), Some(cur)) => {
+                    PathBuf::from(req)
+                        .canonicalize()
+                        .ok()
+                        .zip(cur.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if cmd.action == "view" {
+                if let (Some(bc), Some(proj)) = (cmd.boundary_conditions, self.project.as_mut())
+                    && same_board
+                {
+                    proj.boundary_conditions = bc;
+                    self.status_msg = "Synced boundary conditions from raptor-mcp.".into();
+                }
+                if let (Some(r), Some(proj)) = (cmd.focus_ref.as_deref(), self.project.as_ref())
+                    && let Some(fp) = proj.footprint_by_ref(r)
+                {
+                    self.selected = Some(ElementId::Footprint(fp.id));
+                }
+                if cmd.auto_sim && self.project.is_some() && !self.jobs.is_busy() {
+                    self.start_simulation(ctx);
+                }
+                continue;
+            }
+            if !self.hot_reload_enabled && cmd.action == "reload" {
+                continue;
+            }
+            if let Some(raw_pcb) = cmd.pcb_path {
+                let target = PathBuf::from(&raw_pcb);
+                if target.is_file() {
+                    self.pending_hot_reload_preserve_camera = same_board;
+                    self.pending_hot_reload_auto_sim = cmd.auto_sim;
+                    self.pending_hot_reload_bc = cmd.boundary_conditions;
+                    self.pending_hot_reload_focus_ref = cmd.focus_ref;
+                    self.status_msg = format!("Live reload requested: {}", target.display());
+                    self.load_pcb_paths(target, None, ctx);
+                }
+            } else if same_board
+                && let Some(cur) = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.source_pcb_path.clone())
+            {
+                self.pending_hot_reload_preserve_camera = true;
+                self.pending_hot_reload_auto_sim = cmd.auto_sim;
+                self.pending_hot_reload_bc = cmd.boundary_conditions;
+                self.pending_hot_reload_focus_ref = cmd.focus_ref;
+                self.load_pcb_paths(cur, None, ctx);
+            }
+        }
+
+        // 2. Fallback file-mtime watcher (polls every 500 ms so external KiCad edits also auto-reload).
+        if self.hot_reload_enabled && !self.jobs.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            if self.last_watch_poll.elapsed() >= Duration::from_millis(500) {
+                self.last_watch_poll = Instant::now();
+                let changed_file = self.watched_files.iter().find_map(|(path, old_mt)| {
+                    let new_mt = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+                    (new_mt != *old_mt).then(|| path.clone())
+                });
+                if let Some(changed) = changed_file
+                    && let Some(pcb) = self
+                        .project
+                        .as_ref()
+                        .and_then(|p| p.source_pcb_path.clone())
+                    && pcb.is_file()
+                {
+                    let fname = changed
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file");
+                    self.status_msg = format!("Detected disk change in {fname} — hot-reloading…");
+                    self.pending_hot_reload_preserve_camera = true;
+                    self.pending_hot_reload_auto_sim = false;
+                    self.load_pcb_paths(pcb, None, ctx);
+                }
+            }
         }
     }
 
@@ -1656,7 +1849,8 @@ impl eframe::App for RaptorApp {
             }
         }
 
-        self.process_events();
+        self.process_events(ui.ctx());
+        self.process_live_sync_and_watch(ui.ctx());
 
         let ctx = ui.ctx().clone();
         egui::Panel::top("raptor_top_bar").show(ui, |ui| top_bar::draw_top_bar(self, ui));

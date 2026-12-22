@@ -6,6 +6,7 @@ members = [
     "crates/pcb-mesh3d",
     "crates/sim-engine",
     "crates/raptor-app",
+    "crates/raptor-mcp",
 ]
 
 [workspace.package]
