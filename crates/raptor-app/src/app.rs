@@ -419,6 +419,7 @@ impl RaptorApp {
             FieldQuantity::TemperatureC => &snap.temperature_c,
             FieldQuantity::VoltageV => &snap.voltage_v,
             FieldQuantity::VoltageDropMv => &snap.voltage_drop_mv,
+            FieldQuantity::CurrentA => &snap.current_a,
             FieldQuantity::CurrentDensityAMm2 => &snap.current_density_a_mm2,
             FieldQuantity::PowerDensityMwMm3 => &snap.power_density_mw_mm3,
         };

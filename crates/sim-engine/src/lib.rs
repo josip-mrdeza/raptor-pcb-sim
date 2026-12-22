@@ -17,7 +17,7 @@ pub mod thermal;
 pub use backend::{
     BackendKind, ComputeCapabilities, ComputeContext, VramBudget, WgpuComputeContext,
 };
-pub use grid::{BoundaryNodeLists, SimGrid, ViaLink};
+pub use grid::{BoundaryNodeLists, SimGrid, TraceGeometry, ViaLink};
 pub use ir_drop::{HotpathReport, IrDropConfig, IrDropResult, solve_ir_drop};
 pub use probe_eval::evaluate_probes;
 pub use registry::{SolverId, SolverMeta, all_solvers};

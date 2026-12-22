@@ -18,6 +18,17 @@ pub struct ViaLink {
     pub via_id: u32,
 }
 
+/// Compact trace/arc geometry retained on `SimGrid` for exact discrete KCL cross-section flux cuts.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceGeometry {
+    pub element_id: ElementId,
+    pub layer_idx: usize,
+    pub net_id: u32,
+    pub start_mm: [f32; 2],
+    pub end_mm: [f32; 2],
+    pub width_mm: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BoundaryNodeLists {
     /// `(cell_idx, voltage_v)` Dirichlet voltage anchors.
@@ -55,6 +66,8 @@ pub struct SimGrid {
     pub via_links: Vec<ViaLink>,
     /// Effective cross-sectional area [mm²] (`max(width_mm, 1.1*cell_mm) * cu_t_mm`) for traces & arcs.
     pub trace_cross_section_mm2: std::collections::HashMap<ElementId, f32>,
+    /// Trace & arc centerlines for exact discrete KCL cross-section flux integration (`I_trace [A]`).
+    pub trace_geometries: Vec<TraceGeometry>,
     pub boundaries: BoundaryNodeLists,
     pub warnings: Vec<String>,
     /// Base copper conductivity at 20 °C [S/m].
@@ -430,9 +443,10 @@ impl SimGrid {
             }
         }
 
-        // Precompute effective trace/arc cross-sectional areas [mm²] for accurate per-trace current [A].
+        // Precompute effective trace/arc cross-sectional areas [mm²] and centerlines for exact KCL current [A].
         let mut trace_cross_section_mm2 =
             std::collections::HashMap::with_capacity(project.segments.len() + project.arcs.len());
+        let mut trace_geometries = Vec::with_capacity(project.segments.len() + project.arcs.len());
         let layer_cu_mm = |lname: &str| -> f32 {
             project
                 .stackup
@@ -442,13 +456,39 @@ impl SimGrid {
         };
         for seg in &project.segments {
             let w_eff = seg.width_mm.max(cell_mm * 1.1);
-            trace_cross_section_mm2
-                .insert(ElementId::Segment(seg.id), w_eff * layer_cu_mm(&seg.layer_name));
+            let eid = ElementId::Segment(seg.id);
+            trace_cross_section_mm2.insert(eid, w_eff * layer_cu_mm(&seg.layer_name));
+            if let Some(l_idx) = layer_idx_of(&seg.layer_name) {
+                trace_geometries.push(TraceGeometry {
+                    element_id: eid,
+                    layer_idx: l_idx,
+                    net_id: seg.net_id,
+                    start_mm: seg.start_mm,
+                    end_mm: seg.end_mm,
+                    width_mm: seg.width_mm,
+                });
+            }
         }
         for arc in &project.arcs {
             let w_eff = arc.width_mm.max(cell_mm * 1.1);
-            trace_cross_section_mm2
-                .insert(ElementId::Arc(arc.id), w_eff * layer_cu_mm(&arc.layer_name));
+            let eid = ElementId::Arc(arc.id);
+            trace_cross_section_mm2.insert(eid, w_eff * layer_cu_mm(&arc.layer_name));
+            if let Some(l_idx) = layer_idx_of(&arc.layer_name) {
+                let pts = discretize_arc_3pt(arc.start_mm, arc.mid_mm, arc.end_mm, 8);
+                let (s_pt, e_pt) = if pts.len() >= 6 {
+                    (pts[3], pts[5])
+                } else {
+                    (arc.start_mm, arc.end_mm)
+                };
+                trace_geometries.push(TraceGeometry {
+                    element_id: eid,
+                    layer_idx: l_idx,
+                    net_id: arc.net_id,
+                    start_mm: s_pt,
+                    end_mm: e_pt,
+                    width_mm: arc.width_mm,
+                });
+            }
         }
 
         let mut grid = Self {
@@ -468,6 +508,7 @@ impl SimGrid {
             layer_fr4_thickness_m,
             via_links,
             trace_cross_section_mm2,
+            trace_geometries,
             boundaries: BoundaryNodeLists::default(),
             warnings,
             sigma_cu_20: cu.electrical_conductivity_s_m as f32,
