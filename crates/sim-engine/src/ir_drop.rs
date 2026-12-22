@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use pcb_core::{CancellationToken, ElementId, ElementMetrics};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 #[derive(Debug, Clone)]
@@ -41,13 +42,13 @@ pub struct HotpathReport {
 
 #[derive(Debug, Clone)]
 pub struct IrDropResult {
-    pub voltage_v: Vec<f32>,
-    pub voltage_drop_mv: Vec<f32>,
-    pub current_density_a_mm2: Vec<f32>,
+    pub voltage_v: Arc<Vec<f32>>,
+    pub voltage_drop_mv: Arc<Vec<f32>>,
+    pub current_density_a_mm2: Arc<Vec<f32>>,
     /// Per-cell Joule heating [W].
     pub joule_power_w: Vec<f32>,
     /// Per-cell power density [mW/mm³].
-    pub power_density_mw_mm3: Vec<f32>,
+    pub power_density_mw_mm3: Arc<Vec<f32>>,
     pub max_drop_mv: f32,
     pub max_j_a_mm2: f32,
     pub total_joule_power_w: f32,
@@ -69,6 +70,15 @@ struct IrParamsUniform {
     inv_cell_sq_dummy: f32,
     load_factor: f32,
     _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReduceParamsUniform {
+    count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -139,6 +149,672 @@ pub(crate) fn compute_sheet_conductance(grid: &SimGrid, temp_c: Option<&[f32]>) 
         .collect()
 }
 
+/// Immutable per-grid IR topology (anchors, injections, seeded voltages, BFS floating-island guard).
+/// Computed once per simulation and reused across all electro-thermal coupling steps.
+pub(crate) struct IrTopology {
+    pub fixed_flag: Vec<u32>,
+    pub injection_a: Vec<f32>,
+    pub net_src_v: HashMap<u32, f32>,
+    pub seed_voltage: Vec<f32>,
+}
+
+impl IrTopology {
+    pub(crate) fn build(grid: &SimGrid) -> Self {
+        let n = grid.cell_count();
+        let base_csr = build_via_csr(grid, None);
+
+        let mut fixed_flag = vec![0u32; n];
+        let mut seed_voltage = vec![0.0f32; n];
+        let mut net_src_v: HashMap<u32, f32> = HashMap::new();
+
+        for &(cell, v) in &grid.boundaries.dirichlet_cells {
+            let ci = cell as usize;
+            if ci < n {
+                fixed_flag[ci] = 1;
+                seed_voltage[ci] = v;
+                net_src_v.insert(grid.net_id[ci], v);
+            }
+        }
+        for i in 0..n {
+            if grid.copper_mask[i] != 0
+                && fixed_flag[i] == 0
+                && let Some(&v) = net_src_v.get(&grid.net_id[i])
+            {
+                seed_voltage[i] = v;
+            }
+        }
+
+        let mut injection_a = vec![0.0f32; n];
+        for &(cell, curr_a, _net, _idx) in &grid.boundaries.current_injections {
+            let ci = cell as usize;
+            if ci < n {
+                injection_a[ci] += curr_a;
+            }
+        }
+
+        // O(N) BFS anchor guard: ensure every active connected copper component reaches at least
+        // one Dirichlet anchor so floating islands never drift toward ±∞.
+        {
+            let nx = grid.nx;
+            let ny = grid.ny;
+            let plane = nx * ny;
+            let mut anchored = vec![false; n];
+            let mut queue = std::collections::VecDeque::new();
+            for i in 0..n {
+                if fixed_flag[i] != 0 && grid.copper_mask[i] != 0 {
+                    anchored[i] = true;
+                    queue.push_back(i);
+                }
+            }
+            while let Some(idx) = queue.pop_front() {
+                let my_net = grid.net_id[idx];
+                if my_net == 0 {
+                    continue;
+                }
+                let rem = idx % plane;
+                let y = rem / nx;
+                let x = rem % nx;
+                let mut try_push = |nb: usize| {
+                    if !anchored[nb] && grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
+                        anchored[nb] = true;
+                        queue.push_back(nb);
+                    }
+                };
+                if x > 0 {
+                    try_push(idx - 1);
+                }
+                if x + 1 < nx {
+                    try_push(idx + 1);
+                }
+                if y > 0 {
+                    try_push(idx - nx);
+                }
+                if y + 1 < ny {
+                    try_push(idx + nx);
+                }
+                let vs = base_csr.offset[idx] as usize;
+                let vc = base_csr.count[idx] as usize;
+                for entry in &base_csr.entries[vs..vs + vc] {
+                    try_push(entry.neighbor as usize);
+                }
+            }
+            for i in 0..n {
+                if grid.copper_mask[i] != 0 && !anchored[i] {
+                    fixed_flag[i] = 1;
+                    injection_a[i] = 0.0;
+                }
+            }
+        }
+
+        Self {
+            fixed_flag,
+            injection_a,
+            net_src_v,
+            seed_voltage,
+        }
+    }
+}
+
+/// Persistent GPU IR-drop solver state reused across electro-thermal coupling steps.
+/// Compiles shaders/pipelines once, keeps `voltage` warm in VRAM, and performs GPU-side
+/// workgroup reduction so convergence checks read back <= 4 KB instead of full-grid arrays.
+pub(crate) struct GpuIrDropState {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    sor_pipeline: wgpu::ComputePipeline,
+    reduce_pipeline: wgpu::ComputePipeline,
+    params_red: wgpu::Buffer,
+    params_black: wgpu::Buffer,
+    v_buf: wgpu::Buffer,
+    v_snap_buf: wgpu::Buffer,
+    g_buf: wgpu::Buffer,
+    vent_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+    wg_max_buf: wgpu::Buffer,
+    wg_max_readback_buf: wgpu::Buffer,
+    bg_red: wgpu::BindGroup,
+    bg_black: wgpu::BindGroup,
+    bg_reduce: wgpu::BindGroup,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    reduce_wg: u32,
+    cell_count: usize,
+    nx: u32,
+    ny: u32,
+    num_layers: u32,
+    last_omega: f32,
+    last_load_factor: f32,
+}
+
+impl GpuIrDropState {
+    fn new(
+        gpu: &crate::backend::WgpuComputeContext,
+        grid: &SimGrid,
+        topo: &IrTopology,
+        initial_voltage: &[f32],
+        g_eff: &[f32],
+        csr: &ViaCsr,
+        config: &IrDropConfig,
+    ) -> Self {
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
+        let n = grid.cell_count();
+        let cu_u32: Vec<u32> = grid.copper_mask.iter().map(|&m| m as u32).collect();
+
+        let sor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ir_drop_rb_sor"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ir_drop.wgsl").into()),
+        });
+        let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ir_drop_reduce"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ir_reduce.wgsl").into()),
+        });
+
+        let sor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ir_drop_bgl"),
+            entries: &[
+                buf_layout(0, wgpu::BufferBindingType::Uniform),
+                buf_layout(1, wgpu::BufferBindingType::Storage { read_only: false }),
+                buf_layout(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(4, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(5, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(6, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(7, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(8, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(9, wgpu::BufferBindingType::Storage { read_only: true }),
+            ],
+        });
+        let sor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ir_drop_pl"),
+            bind_group_layouts: &[Some(&sor_bgl)],
+            immediate_size: 0,
+        });
+        let sor_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ir_drop_pipeline"),
+            layout: Some(&sor_pl),
+            module: &sor_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let reduce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ir_reduce_bgl"),
+            entries: &[
+                buf_layout(0, wgpu::BufferBindingType::Uniform),
+                buf_layout(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(3, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ir_reduce_pl"),
+            bind_group_layouts: &[Some(&reduce_bgl)],
+            immediate_size: 0,
+        });
+        let reduce_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ir_reduce_pipeline"),
+            layout: Some(&reduce_pl),
+            module: &reduce_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let omega = effective_omega(grid, config.omega);
+        let mk_uniform = |parity: u32| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ir_params"),
+                contents: bytemuck::bytes_of(&IrParamsUniform {
+                    nx: grid.nx as u32,
+                    ny: grid.ny as u32,
+                    num_layers: grid.num_layers as u32,
+                    parity,
+                    omega,
+                    inv_cell_sq_dummy: 0.0,
+                    load_factor: config.load_factor,
+                    _pad: 0.0,
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let params_red = mk_uniform(0);
+        let params_black = mk_uniform(1);
+
+        let reduce_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_reduce_params"),
+            contents: bytemuck::bytes_of(&ReduceParamsUniform {
+                count: n as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_voltage"),
+            contents: bytemuck::cast_slice(initial_voltage),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+        let v_snap_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir_voltage_snap"),
+            size: (n * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let g_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_geff"),
+            contents: bytemuck::cast_slice(g_eff),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let cu_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_cu"),
+            contents: bytemuck::cast_slice(&cu_u32),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let net_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_net"),
+            contents: bytemuck::cast_slice(&grid.net_id),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let fix_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_fixed"),
+            contents: bytemuck::cast_slice(&topo.fixed_flag),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let inj_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_inj"),
+            contents: bytemuck::cast_slice(&topo.injection_a),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let voff_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_via_off"),
+            contents: bytemuck::cast_slice(&csr.offset),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let vcnt_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_via_cnt"),
+            contents: bytemuck::cast_slice(&csr.count),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let vent_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ir_via_entries"),
+            contents: bytemuck::cast_slice(&csr.entries),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir_readback"),
+            size: (n * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let reduce_wg = ((n as u32).div_ceil(256)).clamp(1, 1024);
+        let wg_max_bytes = (reduce_wg as usize * std::mem::size_of::<f32>()) as u64;
+        let wg_max_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir_wg_max"),
+            size: wg_max_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let wg_max_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir_wg_max_readback"),
+            size: wg_max_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mk_bg = |params_buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ir_bg"),
+                layout: &sor_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: v_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: g_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: cu_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: net_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: fix_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: inj_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: voff_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: vcnt_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: vent_buf.as_entire_binding() },
+                ],
+            })
+        };
+        let bg_red = mk_bg(&params_red);
+        let bg_black = mk_bg(&params_black);
+
+        let bg_reduce = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ir_reduce_bg"),
+            layout: &reduce_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: reduce_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: v_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: v_snap_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wg_max_buf.as_entire_binding() },
+            ],
+        });
+
+        Self {
+            device,
+            queue,
+            sor_pipeline,
+            reduce_pipeline,
+            params_red,
+            params_black,
+            v_buf,
+            v_snap_buf,
+            g_buf,
+            vent_buf,
+            readback_buf,
+            wg_max_buf,
+            wg_max_readback_buf,
+            bg_red,
+            bg_black,
+            bg_reduce,
+            wg_x: (grid.nx as u32).div_ceil(2).div_ceil(16),
+            wg_y: (grid.ny as u32).div_ceil(16),
+            wg_z: grid.num_layers as u32,
+            reduce_wg,
+            cell_count: n,
+            nx: grid.nx as u32,
+            ny: grid.ny as u32,
+            num_layers: grid.num_layers as u32,
+            last_omega: omega,
+            last_load_factor: config.load_factor,
+        }
+    }
+
+    fn update_conductance(&self, g_eff: &[f32], csr: &ViaCsr) {
+        self.queue
+            .write_buffer(&self.g_buf, 0, bytemuck::cast_slice(g_eff));
+        self.queue
+            .write_buffer(&self.vent_buf, 0, bytemuck::cast_slice(&csr.entries));
+    }
+
+    fn sync_params(&mut self, grid: &SimGrid, config: &IrDropConfig) {
+        let omega = effective_omega(grid, config.omega);
+        if (omega - self.last_omega).abs() > 1e-7
+            || (config.load_factor - self.last_load_factor).abs() > 1e-7
+        {
+            self.last_omega = omega;
+            self.last_load_factor = config.load_factor;
+            for (parity, buf) in [(0u32, &self.params_red), (1u32, &self.params_black)] {
+                let u = IrParamsUniform {
+                    nx: self.nx,
+                    ny: self.ny,
+                    num_layers: self.num_layers,
+                    parity,
+                    omega,
+                    inv_cell_sq_dummy: 0.0,
+                    load_factor: config.load_factor,
+                    _pad: 0.0,
+                };
+                self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+            }
+        }
+    }
+
+    fn solve(
+        &mut self,
+        grid: &SimGrid,
+        config: &IrDropConfig,
+        voltage_out: &mut [f32],
+        cancel: &CancellationToken,
+    ) -> Result<(u32, f32), SimError> {
+        self.sync_params(grid, config);
+
+        let byte_size = (self.cell_count * std::mem::size_of::<f32>()) as u64;
+        let wg_max_bytes = (self.reduce_wg as usize * std::mem::size_of::<f32>()) as u64;
+
+        // Time-sliced submissions keep Windows WDDM responsive & enable cancellation while
+        // checking convergence strictly on GPU (<= 4 KB readback per check).
+        // Snapshot `v_buf` right before the last `RESIDUAL_WINDOW` iterations of each check
+        // so the convergence metric reflects local per-window drift rather than a 512-iter sum.
+        const RESIDUAL_WINDOW: u32 = 16;
+        let slice_iters = 128u32;
+        let mut iters = 0u32;
+        let mut last_residual = f32::INFINITY;
+
+        while iters < config.max_iterations {
+            cancel.check()?;
+            let check_stride = if iters >= 512 { 512u32 } else { 256u32 };
+            let target_iters = (iters + check_stride).min(config.max_iterations);
+
+            while iters < target_iters {
+                cancel.check()?;
+                let batch = slice_iters.min(target_iters - iters);
+                let is_check_slice = iters + batch >= target_iters;
+
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ir_drop_batch"),
+                        });
+
+                if is_check_slice {
+                    let tail = batch.min(RESIDUAL_WINDOW);
+                    let lead = batch - tail;
+                    if lead > 0 {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ir_drop_lead_pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&self.sor_pipeline);
+                        for _ in 0..lead {
+                            pass.set_bind_group(0, &self.bg_red, &[]);
+                            pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                            pass.set_bind_group(0, &self.bg_black, &[]);
+                            pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                        }
+                    }
+                    // VRAM-to-VRAM snapshot right before the final `tail` iterations.
+                    encoder.copy_buffer_to_buffer(&self.v_buf, 0, &self.v_snap_buf, 0, byte_size);
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ir_drop_tail_pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&self.sor_pipeline);
+                        for _ in 0..tail {
+                            pass.set_bind_group(0, &self.bg_red, &[]);
+                            pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                            pass.set_bind_group(0, &self.bg_black, &[]);
+                            pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                        }
+                    }
+                    {
+                        let mut rpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ir_reduce_pass"),
+                            timestamp_writes: None,
+                        });
+                        rpass.set_pipeline(&self.reduce_pipeline);
+                        rpass.set_bind_group(0, &self.bg_reduce, &[]);
+                        rpass.dispatch_workgroups(self.reduce_wg, 1, 1);
+                    }
+                    encoder.copy_buffer_to_buffer(
+                        &self.wg_max_buf,
+                        0,
+                        &self.wg_max_readback_buf,
+                        0,
+                        wg_max_bytes,
+                    );
+                } else {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ir_drop_pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.sor_pipeline);
+                    for _ in 0..batch {
+                        pass.set_bind_group(0, &self.bg_red, &[]);
+                        pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                        pass.set_bind_group(0, &self.bg_black, &[]);
+                        pass.dispatch_workgroups(self.wg_x, self.wg_y, self.wg_z);
+                    }
+                }
+
+                self.queue.submit(Some(encoder.finish()));
+                iters += batch;
+
+                if is_check_slice {
+                    let slice = self.wg_max_readback_buf.slice(..);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |res| {
+                        let _ = tx.send(res);
+                    });
+                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                    rx.recv()
+                        .map_err(|_| SimError::GpuUnavailable("readback channel dropped".into()))?
+                        .map_err(|e| SimError::GpuUnavailable(format!("buffer map failed: {e}")))?;
+
+                    {
+                        let data = slice.get_mapped_range().map_err(|e| {
+                            SimError::GpuUnavailable(format!("get_mapped_range failed: {e}"))
+                        })?;
+                        let partials: &[f32] = bytemuck::cast_slice(&data);
+                        last_residual = partials.iter().copied().fold(0.0f32, f32::max);
+                    }
+                    self.wg_max_readback_buf.unmap();
+                } else {
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                }
+            }
+
+            if last_residual < config.convergence_tol {
+                break;
+            }
+        }
+
+        // Single final readback of converged voltage field.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ir_final_readback"),
+            });
+        encoder.copy_buffer_to_buffer(&self.v_buf, 0, &self.readback_buf, 0, byte_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = self.readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| SimError::GpuUnavailable("final readback channel dropped".into()))?
+            .map_err(|e| SimError::GpuUnavailable(format!("final buffer map failed: {e}")))?;
+        {
+            let data = slice
+                .get_mapped_range()
+                .map_err(|e| SimError::GpuUnavailable(format!("get_mapped_range failed: {e}")))?;
+            voltage_out.copy_from_slice(bytemuck::cast_slice(&data));
+        }
+        self.readback_buf.unmap();
+
+        Ok((iters, last_residual))
+    }
+}
+
+/// Reusable IR-drop solver session for coupled electro-thermal loops.
+/// Avoids redoing BFS, shader compilation, and GPU buffer allocations on every coupling step.
+pub(crate) struct IrSolverSession {
+    topo: IrTopology,
+    gpu: Option<GpuIrDropState>,
+    cpu_voltage: Vec<f32>,
+}
+
+impl IrSolverSession {
+    pub(crate) fn new(
+        ctx: &ComputeContext,
+        grid: &SimGrid,
+        config: &IrDropConfig,
+        initial_temp_c: Option<&[f32]>,
+    ) -> Result<Self, SimError> {
+        let n = grid.cell_count();
+        if n == 0 {
+            return Err(SimError::InvalidSetup("empty simulation grid".into()));
+        }
+        let topo = IrTopology::build(grid);
+        let cpu_voltage = topo.seed_voltage.clone();
+        let gpu = if let Some(g) = &ctx.gpu {
+            let g_eff = compute_sheet_conductance(grid, initial_temp_c);
+            let csr = if initial_temp_c.is_some() {
+                build_via_csr(grid, initial_temp_c)
+            } else {
+                build_via_csr(grid, None)
+            };
+            Some(GpuIrDropState::new(
+                g,
+                grid,
+                &topo,
+                &topo.seed_voltage,
+                &g_eff,
+                &csr,
+                config,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            topo,
+            gpu,
+            cpu_voltage,
+        })
+    }
+
+    pub(crate) fn solve_step(
+        &mut self,
+        grid: &SimGrid,
+        config: &IrDropConfig,
+        temp_c: Option<&[f32]>,
+        update_gpu_conductance: bool,
+        cancel: &CancellationToken,
+    ) -> Result<IrDropResult, SimError> {
+        cancel.check()?;
+        let g_eff = compute_sheet_conductance(grid, temp_c);
+        let csr = build_via_csr(grid, temp_c);
+
+        let (iterations, residual, used_gpu) = if let Some(gpu_state) = self.gpu.as_mut() {
+            if update_gpu_conductance {
+                gpu_state.update_conductance(&g_eff, &csr);
+            }
+            let (it, res) = gpu_state.solve(grid, config, &mut self.cpu_voltage, cancel)?;
+            (it, res, true)
+        } else {
+            let (it, res) = solve_ir_drop_cpu(
+                grid,
+                config,
+                &mut self.cpu_voltage,
+                &g_eff,
+                &self.topo.fixed_flag,
+                &self.topo.injection_a,
+                &csr,
+                cancel,
+            )?;
+            (it, res, false)
+        };
+
+        Ok(postprocess_ir_drop(
+            grid,
+            &self.cpu_voltage,
+            &g_eff,
+            &self.topo.net_src_v,
+            &csr,
+            config.hotpath_count,
+            iterations,
+            residual,
+            used_gpu,
+        ))
+    }
+}
+
 /// Solves 2.5D multi-layer DC IR drop on GPU (`wgpu` WGSL) when available or CPU (`rayon`) fallback.
 pub fn solve_ir_drop(
     ctx: &ComputeContext,
@@ -154,110 +830,26 @@ pub fn solve_ir_drop(
         return Err(SimError::InvalidSetup("empty simulation grid".into()));
     }
 
+    let topo = IrTopology::build(grid);
     let g_eff = compute_sheet_conductance(grid, temp_c);
     let csr = build_via_csr(grid, temp_c);
 
-    let mut fixed_flag = vec![0u32; n];
-    let mut voltage = initial_voltage
-        .map(|v| v.to_vec())
-        .unwrap_or_else(|| vec![0.0f32; n]);
-    let mut net_src_v: HashMap<u32, f32> = HashMap::new();
-
-    // Seed each copper cell with its net's nominal source voltage for fast SOR convergence.
-    for &(cell, v) in &grid.boundaries.dirichlet_cells {
-        let ci = cell as usize;
-        if ci < n {
-            fixed_flag[ci] = 1;
-            voltage[ci] = v;
-            net_src_v.insert(grid.net_id[ci], v);
-        }
-    }
-    if initial_voltage.is_none() {
-        for i in 0..n {
-            if grid.copper_mask[i] != 0
-                && fixed_flag[i] == 0
-                && let Some(&v) = net_src_v.get(&grid.net_id[i])
-            {
-                voltage[i] = v;
+    let mut voltage = if let Some(init_v) = initial_voltage {
+        let mut v = init_v.to_vec();
+        for &(cell, val) in &grid.boundaries.dirichlet_cells {
+            let ci = cell as usize;
+            if ci < n {
+                v[ci] = val;
             }
         }
-    }
-
-    let mut injection_a = vec![0.0f32; n];
-    for &(cell, curr_a, _net, _idx) in &grid.boundaries.current_injections {
-        let ci = cell as usize;
-        if ci < n {
-            injection_a[ci] += curr_a;
-        }
-    }
-
-    // O(N) BFS anchor guard: ensure every active connected copper component reaches at least one
-    // Dirichlet anchor. Floating islands with current injection have no finite KCL solution and
-    // would otherwise drift toward ±∞, destabilizing iterative solvers and GPU/CPU parity.
-    {
-        let nx = grid.nx;
-        let ny = grid.ny;
-        let plane = nx * ny;
-        let mut anchored = vec![false; n];
-        let mut queue = std::collections::VecDeque::new();
-        for i in 0..n {
-            if fixed_flag[i] != 0 && grid.copper_mask[i] != 0 {
-                anchored[i] = true;
-                queue.push_back(i);
-            }
-        }
-        while let Some(idx) = queue.pop_front() {
-            let my_net = grid.net_id[idx];
-            if my_net == 0 {
-                continue;
-            }
-            let rem = idx % plane;
-            let y = rem / nx;
-            let x = rem % nx;
-            let mut try_push = |nb: usize| {
-                if !anchored[nb] && grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
-                    anchored[nb] = true;
-                    queue.push_back(nb);
-                }
-            };
-            if x > 0 {
-                try_push(idx - 1);
-            }
-            if x + 1 < nx {
-                try_push(idx + 1);
-            }
-            if y > 0 {
-                try_push(idx - nx);
-            }
-            if y + 1 < ny {
-                try_push(idx + nx);
-            }
-            let vs = csr.offset[idx] as usize;
-            let vc = csr.count[idx] as usize;
-            for entry in &csr.entries[vs..vs + vc] {
-                try_push(entry.neighbor as usize);
-            }
-        }
-        for i in 0..n {
-            if grid.copper_mask[i] != 0 && !anchored[i] {
-                fixed_flag[i] = 1;
-                injection_a[i] = 0.0;
-            }
-        }
-    }
+        v
+    } else {
+        topo.seed_voltage.clone()
+    };
 
     let (iterations, residual, used_gpu) = if let Some(gpu) = &ctx.gpu {
-        let res = solve_ir_drop_wgpu(
-            gpu,
-            grid,
-            config,
-            &mut voltage,
-            &g_eff,
-            &fixed_flag,
-            &injection_a,
-            &csr,
-            cancel,
-        )?;
+        let mut state = GpuIrDropState::new(gpu, grid, &topo, &voltage, &g_eff, &csr, config);
+        let res = state.solve(grid, config, &mut voltage, cancel)?;
         (res.0, res.1, true)
     } else {
         let res = solve_ir_drop_cpu(
@@ -265,8 +857,8 @@ pub fn solve_ir_drop(
             config,
             &mut voltage,
             &g_eff,
-            &fixed_flag,
-            &injection_a,
+            &topo.fixed_flag,
+            &topo.injection_a,
             &csr,
             cancel,
         )?;
@@ -277,7 +869,7 @@ pub fn solve_ir_drop(
         grid,
         &voltage,
         &g_eff,
-        &net_src_v,
+        &topo.net_src_v,
         &csr,
         config.hotpath_count,
         iterations,
@@ -289,10 +881,10 @@ pub fn solve_ir_drop(
 fn effective_omega(grid: &SimGrid, requested: f32) -> f32 {
     let n_eff = (grid.nx.max(grid.ny) as f32).max(16.0);
     if n_eff >= 150.0 {
-        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.94);
-        requested.max(omega_opt).clamp(1.0, 1.94)
+        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.88);
+        requested.max(omega_opt).clamp(1.0, 1.88)
     } else {
-        requested.clamp(1.0, 1.94)
+        requested.clamp(1.0, 1.88)
     }
 }
 
@@ -355,7 +947,9 @@ fn solve_ir_drop_cpu(
                         let mut sum_g = 0.0f32;
 
                         // SAFETY: Red-Black parity guarantees no thread writes to any neighbor read here.
-                        let v_ro = unsafe { std::slice::from_raw_parts(v_ptr as *const f32, plane * n_layers) };
+                        let v_ro = unsafe {
+                            std::slice::from_raw_parts(v_ptr as *const f32, plane * n_layers)
+                        };
 
                         let mut add_nb = |nb: usize| {
                             if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
@@ -418,226 +1012,6 @@ fn solve_ir_drop_cpu(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_ir_drop_wgpu(
-    gpu: &crate::backend::WgpuComputeContext,
-    grid: &SimGrid,
-    config: &IrDropConfig,
-    voltage: &mut [f32],
-    g_eff: &[f32],
-    fixed_flag: &[u32],
-    injection_a: &[f32],
-    csr: &ViaCsr,
-    cancel: &CancellationToken,
-) -> Result<(u32, f32), SimError> {
-    let device = &gpu.device;
-    let queue = &gpu.queue;
-    let n = grid.cell_count();
-    let cu_u32: Vec<u32> = grid.copper_mask.iter().map(|&m| m as u32).collect();
-
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ir_drop_rb_sor"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ir_drop.wgsl").into()),
-    });
-
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("ir_drop_bgl"),
-        entries: &[
-            buf_layout(0, wgpu::BufferBindingType::Uniform),
-            buf_layout(1, wgpu::BufferBindingType::Storage { read_only: false }),
-            buf_layout(2, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(3, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(4, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(5, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(6, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(7, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(8, wgpu::BufferBindingType::Storage { read_only: true }),
-            buf_layout(9, wgpu::BufferBindingType::Storage { read_only: true }),
-        ],
-    });
-
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("ir_drop_pl"),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("ir_drop_pipeline"),
-        layout: Some(&pipeline_layout),
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-
-    let omega = effective_omega(grid, config.omega);
-    let mk_uniform = |parity: u32| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ir_params"),
-            contents: bytemuck::bytes_of(&IrParamsUniform {
-                nx: grid.nx as u32,
-                ny: grid.ny as u32,
-                num_layers: grid.num_layers as u32,
-                parity,
-                omega,
-                inv_cell_sq_dummy: 0.0,
-                load_factor: config.load_factor,
-                _pad: 0.0,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
-    };
-    let params_red = mk_uniform(0);
-    let params_black = mk_uniform(1);
-
-    let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_voltage"),
-        contents: bytemuck::cast_slice(voltage),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    });
-    let g_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_geff"),
-        contents: bytemuck::cast_slice(g_eff),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let cu_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_cu"),
-        contents: bytemuck::cast_slice(&cu_u32),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let net_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_net"),
-        contents: bytemuck::cast_slice(&grid.net_id),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let fix_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_fixed"),
-        contents: bytemuck::cast_slice(fixed_flag),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let inj_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_inj"),
-        contents: bytemuck::cast_slice(injection_a),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let voff_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_via_off"),
-        contents: bytemuck::cast_slice(&csr.offset),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let vcnt_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_via_cnt"),
-        contents: bytemuck::cast_slice(&csr.count),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let vent_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("ir_via_entries"),
-        contents: bytemuck::cast_slice(&csr.entries),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-
-    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ir_readback"),
-        size: (n * std::mem::size_of::<f32>()) as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let mk_bg = |params_buf: &wgpu::Buffer| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ir_bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: v_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: g_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: cu_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: net_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: fix_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: inj_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: voff_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: vcnt_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: vent_buf.as_entire_binding() },
-            ],
-        })
-    };
-    let bg_red = mk_bg(&params_red);
-    let bg_black = mk_bg(&params_black);
-
-    let wg_x = (grid.nx as u32).div_ceil(16);
-    let wg_y = (grid.ny as u32).div_ceil(16);
-    let wg_z = grid.num_layers as u32;
-
-    // Time-sliced submissions keep Windows WDDM responsive & enable immediate cancellation.
-    let slice_iters = 128u32;
-    let mut iters = 0u32;
-    let mut last_residual = f32::INFINITY;
-    let mut prev_v = voltage.to_vec();
-
-    while iters < config.max_iterations {
-        cancel.check()?;
-        let batch = slice_iters.min(config.max_iterations - iters);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ir_drop_batch"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ir_drop_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            for _ in 0..batch {
-                pass.set_bind_group(0, &bg_red, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-                pass.set_bind_group(0, &bg_black, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-            }
-        }
-        iters += batch;
-
-        let check_now = iters.is_multiple_of(256) || iters >= config.max_iterations;
-        if check_now {
-            encoder.copy_buffer_to_buffer(&v_buf, 0, &readback_buf, 0, (n * 4) as u64);
-        }
-        queue.submit(Some(encoder.finish()));
-
-        if check_now {
-            let slice = readback_buf.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            rx.recv()
-                .map_err(|_| SimError::GpuUnavailable("readback channel dropped".into()))?
-                .map_err(|e| SimError::GpuUnavailable(format!("buffer map failed: {e}")))?;
-
-            {
-                let data = slice
-                    .get_mapped_range()
-                    .map_err(|e| SimError::GpuUnavailable(format!("get_mapped_range failed: {e}")))?;
-                let floats: &[f32] = bytemuck::cast_slice(&data);
-                last_residual = floats
-                    .par_iter()
-                    .zip(prev_v.par_iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .reduce(|| 0.0f32, f32::max);
-                prev_v.copy_from_slice(floats);
-            }
-            readback_buf.unmap();
-            if last_residual < config.convergence_tol {
-                break;
-            }
-        } else {
-            let _ = device.poll(wgpu::PollType::Poll);
-        }
-    }
-
-    voltage.copy_from_slice(&prev_v);
-    Ok((iters, last_residual))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn postprocess_ir_drop(
     grid: &SimGrid,
     voltage: &[f32],
@@ -660,112 +1034,147 @@ fn postprocess_ir_drop(
     let mut joule_power_w = vec![0.0f32; n];
     let mut power_density_mw_mm3 = vec![0.0f32; n];
 
-    let mut max_drop_mv = 0.0f32;
-    let mut max_j = 0.0f32;
-    let mut total_joule_w = 0.0f32;
+    // Parallel per-row computation of ΔV, J, Joule power, and power density via Rayon.
+    let (max_drop_mv, max_j, total_joule_w, element_metrics, mut candidates) = voltage_drop_mv
+        .par_chunks_mut(nx)
+        .zip(current_density_a_mm2.par_chunks_mut(nx))
+        .zip(joule_power_w.par_chunks_mut(nx))
+        .zip(power_density_mw_mm3.par_chunks_mut(nx))
+        .enumerate()
+        .fold(
+            || {
+                (
+                    0.0f32,
+                    0.0f32,
+                    0.0f64,
+                    HashMap::<ElementId, ElementMetrics>::new(),
+                    Vec::<(usize, f32)>::new(),
+                )
+            },
+            |(mut l_max_drop, mut l_max_j, mut l_total_p, mut l_metrics, mut l_cands),
+             (row_global, (((drop_row, j_row), p_row), pd_row))| {
+                let l = row_global / ny;
+                let y = row_global % ny;
+                let base = l * plane + y * nx;
 
-    for l in 0..grid.num_layers {
-        for y in 0..ny {
-            for x in 0..nx {
-                let idx = l * plane + y * nx + x;
-                if grid.copper_mask[idx] == 0 {
-                    continue;
-                }
-                let my_net = grid.net_id[idx];
-                if my_net == 0 {
-                    continue;
-                }
-                let v_c = voltage[idx];
-                if let Some(&v_src) = net_src_v.get(&my_net) {
-                    let drop = (v_src - v_c).abs() * 1000.0;
-                    voltage_drop_mv[idx] = drop;
-                    max_drop_mv = max_drop_mv.max(drop);
-                }
+                for x in 0..nx {
+                    let idx = base + x;
+                    if grid.copper_mask[idx] == 0 {
+                        continue;
+                    }
+                    let my_net = grid.net_id[idx];
+                    if my_net == 0 {
+                        continue;
+                    }
+                    let v_c = voltage[idx];
+                    let drop = if let Some(&v_src) = net_src_v.get(&my_net) {
+                        let d = (v_src - v_c).abs() * 1000.0;
+                        drop_row[x] = d;
+                        l_max_drop = l_max_drop.max(d);
+                        d
+                    } else {
+                        0.0
+                    };
 
-                let g_c = g_eff[idx];
-                let cu_t = grid.cu_thickness_m[idx].max(1e-6);
-                let mut i_x = 0.0f32;
-                let mut i_y = 0.0f32;
-                let mut p_joule = 0.0f32;
+                    let g_c = g_eff[idx];
+                    let cu_t = grid.cu_thickness_m[idx].max(1e-6);
+                    let mut i_x = 0.0f32;
+                    let mut i_y = 0.0f32;
+                    let mut p_joule = 0.0f32;
 
-                let mut eval_edge = |nb: usize, is_x: bool, sign: f32| {
-                    if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
-                        let g_n = g_eff[nb];
-                        let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
-                        let dv = v_c - voltage[nb];
-                        let i_edge = g_edge * dv;
-                        p_joule += 0.5 * g_edge * dv * dv;
-                        if is_x {
-                            i_x += 0.5 * sign * i_edge;
-                        } else {
-                            i_y += 0.5 * sign * i_edge;
+                    let mut eval_edge = |nb: usize, is_x: bool, sign: f32| {
+                        if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
+                            let g_n = g_eff[nb];
+                            let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
+                            let dv = v_c - voltage[nb];
+                            let i_edge = g_edge * dv;
+                            p_joule += 0.5 * g_edge * dv * dv;
+                            if is_x {
+                                i_x += 0.5 * sign * i_edge;
+                            } else {
+                                i_y += 0.5 * sign * i_edge;
+                            }
+                        }
+                    };
+
+                    if x > 0 {
+                        eval_edge(idx - 1, true, -1.0);
+                    }
+                    if x + 1 < nx {
+                        eval_edge(idx + 1, true, 1.0);
+                    }
+                    if y > 0 {
+                        eval_edge(idx - nx, false, -1.0);
+                    }
+                    if y + 1 < ny {
+                        eval_edge(idx + nx, false, 1.0);
+                    }
+
+                    let vs = csr.offset[idx] as usize;
+                    let vc = csr.count[idx] as usize;
+                    for entry in &csr.entries[vs..vs + vc] {
+                        let nb = entry.neighbor as usize;
+                        if grid.net_id[nb] == my_net {
+                            let dv = v_c - voltage[nb];
+                            p_joule += 0.5 * entry.g_elec * dv * dv;
                         }
                     }
-                };
 
-                if x > 0 {
-                    eval_edge(idx - 1, true, -1.0);
-                }
-                if x + 1 < nx {
-                    eval_edge(idx + 1, true, 1.0);
-                }
-                if y > 0 {
-                    eval_edge(idx - nx, false, -1.0);
-                }
-                if y + 1 < ny {
-                    eval_edge(idx + nx, false, 1.0);
-                }
+                    let i_mag = (i_x * i_x + i_y * i_y).sqrt();
+                    let area_mm2 = (dx * cu_t) * 1e6;
+                    let j_a_mm2 = i_mag / area_mm2.max(1e-6);
 
-                let vs = csr.offset[idx] as usize;
-                let vc = csr.count[idx] as usize;
-                for entry in &csr.entries[vs..vs + vc] {
-                    let nb = entry.neighbor as usize;
-                    if grid.net_id[nb] == my_net {
-                        let dv = v_c - voltage[nb];
-                        p_joule += 0.5 * entry.g_elec * dv * dv;
+                    j_row[x] = j_a_mm2;
+                    p_row[x] = p_joule;
+                    let vol_mm3 = (dx * dx * cu_t) * 1e9;
+                    pd_row[x] = (p_joule * 1000.0) / vol_mm3.max(1e-9);
+                    l_max_j = l_max_j.max(j_a_mm2);
+                    l_total_p += p_joule as f64;
+
+                    if j_a_mm2 > 1.0 {
+                        l_cands.push((idx, j_a_mm2));
+                    }
+                    if let Some(eid) = grid.owner_element[idx] {
+                        let entry = l_metrics.entry(eid).or_default();
+                        entry.voltage_v = Some(v_c);
+                        entry.voltage_drop_mv = Some(entry.voltage_drop_mv.unwrap_or(0.0).max(drop));
+                        entry.current_density_a_mm2 =
+                            Some(entry.current_density_a_mm2.unwrap_or(0.0).max(j_a_mm2));
+                        entry.power_loss_mw =
+                            Some(entry.power_loss_mw.unwrap_or(0.0) + p_joule * 1000.0);
                     }
                 }
 
-                let i_mag = (i_x * i_x + i_y * i_y).sqrt();
-                let area_mm2 = (dx * cu_t) * 1e6;
-                let j_a_mm2 = i_mag / area_mm2.max(1e-6);
+                (l_max_drop, l_max_j, l_total_p, l_metrics, l_cands)
+            },
+        )
+        .reduce(
+            || (0.0f32, 0.0f32, 0.0f64, HashMap::new(), Vec::new()),
+            |(d1, j1, p1, mut m1, mut c1), (d2, j2, p2, m2, mut c2)| {
+                for (eid, e2) in m2 {
+                    let e1 = m1.entry(eid).or_default();
+                    if e2.voltage_v.is_some() {
+                        e1.voltage_v = e2.voltage_v;
+                    }
+                    if let Some(vd) = e2.voltage_drop_mv {
+                        e1.voltage_drop_mv = Some(e1.voltage_drop_mv.unwrap_or(0.0).max(vd));
+                    }
+                    if let Some(jd) = e2.current_density_a_mm2 {
+                        e1.current_density_a_mm2 =
+                            Some(e1.current_density_a_mm2.unwrap_or(0.0).max(jd));
+                    }
+                    if let Some(pmw) = e2.power_loss_mw {
+                        e1.power_loss_mw = Some(e1.power_loss_mw.unwrap_or(0.0) + pmw);
+                    }
+                }
+                c1.append(&mut c2);
+                (d1.max(d2), j1.max(j2), p1 + p2, m1, c1)
+            },
+        );
 
-                current_density_a_mm2[idx] = j_a_mm2;
-                joule_power_w[idx] = p_joule;
-                let vol_mm3 = (dx * dx * cu_t) * 1e9;
-                power_density_mw_mm3[idx] = (p_joule * 1000.0) / vol_mm3.max(1e-9);
-                max_j = max_j.max(j_a_mm2);
-                total_joule_w += p_joule;
-            }
-        }
-    }
-
-    // Aggregate per-element telemetry & pick top-K unique hotpaths.
-    let mut element_metrics: HashMap<ElementId, ElementMetrics> = HashMap::new();
-    let mut candidates: Vec<(usize, f32)> = Vec::new();
-
-    for (idx, &j) in current_density_a_mm2.iter().enumerate() {
-        if grid.copper_mask[idx] == 0 {
-            continue;
-        }
-        if j > 1.0 {
-            candidates.push((idx, j));
-        }
-        if let Some(eid) = grid.owner_element[idx] {
-            let entry = element_metrics.entry(eid).or_default();
-            entry.voltage_v = Some(voltage[idx]);
-            entry.voltage_drop_mv = Some(
-                entry
-                    .voltage_drop_mv
-                    .unwrap_or(0.0)
-                    .max(voltage_drop_mv[idx]),
-            );
-            entry.current_density_a_mm2 = Some(entry.current_density_a_mm2.unwrap_or(0.0).max(j));
-            entry.power_loss_mw = Some(entry.power_loss_mw.unwrap_or(0.0) + joule_power_w[idx] * 1000.0);
-        }
-    }
-
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.par_sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut hotpaths = Vec::new();
     let mut seen_elements = std::collections::HashSet::new();
     for (idx, j) in candidates {
@@ -794,14 +1203,14 @@ fn postprocess_ir_drop(
     }
 
     IrDropResult {
-        voltage_v: voltage.to_vec(),
-        voltage_drop_mv,
-        current_density_a_mm2,
+        voltage_v: Arc::new(voltage.to_vec()),
+        voltage_drop_mv: Arc::new(voltage_drop_mv),
+        current_density_a_mm2: Arc::new(current_density_a_mm2),
         joule_power_w,
-        power_density_mw_mm3,
+        power_density_mw_mm3: Arc::new(power_density_mw_mm3),
         max_drop_mv,
         max_j_a_mm2: max_j,
-        total_joule_power_w: total_joule_w,
+        total_joule_power_w: total_joule_w as f32,
         hotpaths,
         element_metrics,
         iterations,

@@ -30,13 +30,10 @@ struct ViaEntry {
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x;
     let y = gid.y;
     let l = gid.z;
+    let x = gid.x * 2u + ((y + l + params.parity) & 1u);
     if (x >= params.nx || y >= params.ny || l >= params.num_layers) {
-        return;
-    }
-    if (((x + y + l) & 1u) != params.parity) {
         return;
     }
 

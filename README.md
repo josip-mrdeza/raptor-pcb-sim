@@ -108,15 +108,17 @@ Run tests, lint checks, and headless end-to-end smoke test:
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 .\target\release\raptor-app.exe --smoke-test
-.\target\release\raptor-app.exe --smoke-pcb path\to\board.kicad_pcb
+.\target\release\raptor-app.exe --smoke-pcb path\to\board.kicad_pcb --cell-mm 0.10 --duration 60 --sample-dt 0.1 --ambient 20 --stream
 ```
 
-### Verified Status (`fix/kicad10-nets-and-solver`)
-- **Automated Tests:** `28/28` passing (`pcb-core`: 6, `kicad-io`: 6 including KiCad 10 string-only `(net "/Name")` interning, non-monotonic layer ID physical sorting, and BMS rail voltage inference, `pcb-mesh3d`: 5 including authentic KiCad `.wrl` loading, outward `F.Cu` normals, and cutout/overlap-aware zone picking, `sim-engine`: 11 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, `net_id == 0` short-circuit isolation, radius probe isolation, and mid-solve cancellation).
+### Verified Status (`feat/gpu-resident-solver`)
+- **Automated Tests:** `29/29` passing (`pcb-core`: 6, `kicad-io`: 6 including KiCad 10 string-only `(net "/Name")` interning, non-monotonic layer ID physical sorting, and BMS rail voltage inference, `pcb-mesh3d`: 5 including authentic KiCad `.wrl` loading, outward `F.Cu` normals, and cutout/overlap-aware zone picking, `sim-engine`: 12 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, GPU probe gather plan parity, high-res return-pin ground bounce, `net_id == 0` short-circuit isolation, radius probe isolation, and mid-solve cancellation).
 - **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
-- **Release Smoke Tests:**
-  - Demo board (`--smoke-test`): Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 9 layer meshes + **11/11 authentic KiCad 3D** component instances, auto-detects **3 GND/power rails**, **2 connectors**, and **3 pours/planes**, runs high-res **`300×200×4` (`0.20 mm`)** coupled electro-thermal solve (`gpu=true`, `T=25.0..57.6 °C`, `max_drop=9.1 mV`, 4 frames streamed), and verifies editable JSON color/preset roundtrip.
-  - Real KiCad 10 (`version 20260206`) 4-layer 300W BMS board (`--smoke-pcb`): Parses `68` string-only nets (`9` GND/power rails), `105` schematic symbols, `6` connectors, `14` zones in physical `[F.Cu, In1.Cu, In2.Cu, B.Cu]` stackup order; solves `670×391×4` (`0.20 mm`, `786` via links) on RTX 4050 GPU with `/GND = 0.000..0.003 V` (`2.62 mV` drop), `/+VIN_30V = 29.94..30.00 V`, `/+BATT = 16.76..16.80 V`, `/+3V3 = 3.27..3.30 V`, and board `T = 25.0..61.0 °C`.
+- **GPU-Resident Solver Performance (`NVIDIA GeForce RTX 4050 Laptop GPU / Vulkan`):**
+  - Persistent `GpuIrDropState` + half-width packed Red-Black WGSL kernels (`100%` active warp lanes), GPU-side `ir_reduce.wgsl` (`<= 4 KB` convergence readback), GPU-side `thermal_reduce.wgsl` (`<= 8–32 KB` min/max + probe gather), Rayon-parallel postprocessing/precompute, `Arc<Vec<f32>>` zero-copy snapshot sharing, and coalesced UI heatmap refreshes.
+  - Real KiCad 10 4-layer 300W BMS (`0.20 mm`, `670×391×4`, `30 s` coupled): solve time **5.23 s** (`11.06 s` total end-to-end vs. `20.22 s` before).
+  - Ultra-resolution streaming BMS (`0.10 mm`, `1340×781×4` = 4.19M cells, `60 s`, `0.1 s` graph sampling, `20 °C` ambient): **50.62 s** solve streaming **601** graph frames with only **34** full-grid heatmap readbacks (down from 601).
+  - Demo board (`--smoke-test`): Passes end-to-end (`300×200×4`, `0.20 mm`, `gpu=true`, `T=25.0..57.6 °C`, `max_drop=8.7 mV`, 11/11 authentic KiCad 3D models).
 - **Architecture Reference:** See [docs/architecture.md](docs/architecture.md) for coordinate conventions, KiCad 10 `embedded_files` decoding, WGSL/CPU parity design, and Phase 2–3 extension points.
 
 ## Roadmap

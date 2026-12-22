@@ -24,10 +24,36 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--smoke-pcb") {
         let Some(pcb_arg) = args.get(pos + 1) else {
-            eprintln!("Usage: raptor-app --smoke-pcb <path-to-.kicad_pcb>");
+            eprintln!("Usage: raptor-app --smoke-pcb <path-to-.kicad_pcb> [--cell-mm 0.2] [--duration 30] [--sample-dt 5.0] [--ambient 25] [--vram-pct 90] [--stream]");
             std::process::exit(1);
         };
-        if let Err(err) = run_smoke_pcb(std::path::Path::new(pcb_arg)) {
+        let parse_f32_flag = |flag: &str| -> Option<f32> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<f32>().ok())
+        };
+        let parse_u32_flag = |flag: &str| -> Option<u32> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<u32>().ok())
+        };
+        let cell_mm = parse_f32_flag("--cell-mm");
+        let duration_s = parse_f32_flag("--duration").unwrap_or(30.0);
+        let sample_dt = parse_f32_flag("--sample-dt").unwrap_or(5.0);
+        let ambient_c = parse_f32_flag("--ambient").unwrap_or(25.0);
+        let vram_pct = parse_u32_flag("--vram-pct").unwrap_or(90);
+        let stream = args.iter().any(|a| a == "--stream");
+        if let Err(err) = run_smoke_pcb(
+            std::path::Path::new(pcb_arg),
+            cell_mm,
+            duration_s,
+            sample_dt,
+            ambient_c,
+            vram_pct,
+            stream,
+        ) {
             eprintln!("SMOKE PCB FAILED: {err}");
             std::process::exit(1);
         }
@@ -164,7 +190,15 @@ fn run_smoke_test() -> Result<(), String> {
 
 /// Headless diagnostic run against any user `.kicad_pcb` (with optional sibling `.kicad_sch`),
 /// reporting stackup order, parsed nets, connectors, boundary conditions, and per-net electro-thermal telemetry.
-fn run_smoke_pcb(pcb_path: &std::path::Path) -> Result<(), String> {
+fn run_smoke_pcb(
+    pcb_path: &std::path::Path,
+    cell_mm_override: Option<f32>,
+    duration_s: f32,
+    sample_dt: f32,
+    ambient_c: f32,
+    vram_pct: u32,
+    stream: bool,
+) -> Result<(), String> {
     let cancel = CancellationToken::new();
     let compute = ComputeContext::init(pcb_core::ComputeBackendPref::AutoGpuThenCpu);
     println!(
@@ -284,11 +318,12 @@ fn run_smoke_pcb(pcb_path: &std::path::Path) -> Result<(), String> {
     }
 
     let prefs = AppPreferences::default();
-    let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
+    let cell_mm = cell_mm_override.unwrap_or(prefs.sim_defaults.cell_size_mm);
+    let budget = VramBudget::from_capabilities(&compute.capabilities, vram_pct);
     let grid = SimGrid::build(
         &project,
         &MaterialLibrary::default_engineering(),
-        prefs.sim_defaults.cell_size_mm,
+        cell_mm,
         budget,
         &cancel,
     )
@@ -307,16 +342,60 @@ fn run_smoke_pcb(pcb_path: &std::path::Path) -> Result<(), String> {
 
     let cfg = ThermalConfig {
         env: pcb_core::ThermalEnvironment {
-            duration_s: 30.0,
+            ambient_c,
+            duration_s,
             enable_electro_thermal_coupling: true,
             coupling_interval_s: 5.0,
             ..Default::default()
         },
-        sample_interval_s: 5.0,
+        sample_interval_s: sample_dt,
+        gpu_substep_batch: 128,
         ..Default::default()
     };
-    let res = solve_coupled_thermal(&compute, &grid, &cfg, &[], None, &cancel)
+    let (stream_tx, stream_rx) = if stream {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let probes = if stream {
+        vec![Probe {
+            id: 1,
+            name: "Center".into(),
+            position_mm: [
+                grid.origin_mm[0] + 0.5 * grid.nx as f32 * grid.cell_size_mm,
+                grid.origin_mm[1] + 0.5 * grid.ny as f32 * grid.cell_size_mm,
+                grid.layer_z_mm[0],
+            ],
+            radius_mm: 2.5,
+            scope: ProbeScope::LayerDisk { copper_layer_idx: 0 },
+            aggregation: ProbeAggregation::PeakMax,
+            enabled: true,
+            color: HexColor::from_rgb(255, 160, 0),
+        }]
+    } else {
+        Vec::new()
+    };
+    let t_solve = std::time::Instant::now();
+    let res = solve_coupled_thermal(&compute, &grid, &cfg, &probes, stream_tx.as_ref(), &cancel)
         .map_err(|e| format!("coupled solve failed: {e}"))?;
+    let solve_s = t_solve.elapsed().as_secs_f64();
+    drop(stream_tx);
+    if let Some(rx) = stream_rx {
+        let mut total_frames = 0usize;
+        let mut full_heatmaps = 0usize;
+        while let Ok(snap) = rx.try_recv() {
+            total_frames += 1;
+            if snap.heatmap_dirty {
+                full_heatmaps += 1;
+            }
+        }
+        println!(
+            "[pcb-diag] streamed {total_frames} graph frames ({full_heatmaps} full heatmap readbacks) in {solve_s:.2} s"
+        );
+    } else {
+        println!("[pcb-diag] headless solve time: {solve_s:.2} s");
+    }
     let ir = res.last_ir.as_ref().ok_or("missing IR result")?;
     println!(
         "[pcb-diag] coupled solve (gpu={}, iters={}, residual={:.2e}): T={:.2}..{:.2} °C | max_drop={:.2} mV | max_J={:.2} A/mm² | total_joule={:.3} W",

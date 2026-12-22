@@ -435,6 +435,7 @@ impl RaptorApp {
 
     fn process_events(&mut self) {
         let events = self.jobs.poll_events();
+        let mut need_heatmap_refresh = false;
         for ev in events {
             match ev {
                 JobEvent::Progress(p) => {
@@ -475,14 +476,20 @@ impl RaptorApp {
                     for (pid, qty, val) in &snap.probe_samples {
                         self.time_series.push(*pid, *qty, snap.sim_time_s, *val);
                     }
-                    self.element_metrics = snap.element_metrics.clone();
-                    self.hotpaths = snap.hotpaths.clone();
+                    if snap.heatmap_dirty || !snap.element_metrics.is_empty() {
+                        self.element_metrics = snap.element_metrics.clone();
+                    }
+                    if snap.heatmap_dirty || !snap.hotpaths.is_empty() {
+                        self.hotpaths = snap.hotpaths.clone();
+                    }
                     self.status_msg = format!(
                         "{} — t = {:.2} s | Tmax = {:.1} °C | ΔVmax = {:.1} mV",
                         snap.progress.stage, snap.sim_time_s, snap.temp_max_c, snap.max_drop_mv
                     );
+                    if snap.heatmap_dirty || self.last_snapshot.is_none() {
+                        need_heatmap_refresh = true;
+                    }
                     self.last_snapshot = Some(*snap);
-                    self.refresh_heatmap_texture();
                 }
                 JobEvent::SimFinished { summary } => {
                     self.status_msg = summary;
@@ -494,6 +501,9 @@ impl RaptorApp {
                     self.status_msg = format!("Failed ({label}): {error}");
                 }
             }
+        }
+        if need_heatmap_refresh {
+            self.refresh_heatmap_texture();
         }
     }
 

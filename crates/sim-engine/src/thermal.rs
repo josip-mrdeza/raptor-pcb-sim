@@ -1,8 +1,8 @@
 use crate::SimError;
 use crate::backend::ComputeContext;
 use crate::grid::SimGrid;
-use crate::ir_drop::{HotpathReport, IrDropConfig, IrDropResult, buf_layout, solve_ir_drop};
-use crate::probe_eval::evaluate_probes;
+use crate::ir_drop::{HotpathReport, IrDropConfig, IrDropResult, IrSolverSession, buf_layout};
+use crate::probe_eval::{ProbeGatherPlan, evaluate_probes};
 use bytemuck::{Pod, Zeroable};
 use crossbeam_channel::Sender;
 use pcb_core::{
@@ -11,11 +11,20 @@ use pcb_core::{
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
 const SIGMA_SB: f64 = 5.670_374_419e-8;
-const IMPLICIT_SWEEPS: u32 = 28;
-const OMEGA_TH: f32 = 1.25;
+const IMPLICIT_SWEEPS: u32 = 12;
+const OMEGA_TH: f32 = 1.20;
+/// Minimum wall-clock interval between full-grid 3D heatmap readbacks during live UI streaming.
+/// Graph probe samples & min/max telemetry still stream at full `sample_interval_s` cadence via
+/// tiny (<= 32 KB) GPU reductions.
+const FULL_HEATMAP_INTERVAL: Duration = Duration::from_millis(500);
+/// Skip redundant coupled IR re-solves when peak temperature changed by less than this threshold
+/// (copper conductivity σ(T) shifts by < 0.8% per 2 °C) and load factor is unchanged.
+const COUPLE_TEMP_DELTA_C: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct ThermalConfig {
@@ -44,14 +53,15 @@ impl Default for ThermalConfig {
 }
 
 /// Streaming telemetry snapshot emitted from the solver to the UI thread.
+/// Full-grid arrays are `Arc`-shared so unchanged fields cost zero RAM copies between ticks.
 #[derive(Debug, Clone)]
 pub struct SimFrameSnapshot {
     pub sim_time_s: f64,
-    pub temperature_c: Vec<f32>,
-    pub voltage_v: Vec<f32>,
-    pub voltage_drop_mv: Vec<f32>,
-    pub current_density_a_mm2: Vec<f32>,
-    pub power_density_mw_mm3: Vec<f32>,
+    pub temperature_c: Arc<Vec<f32>>,
+    pub voltage_v: Arc<Vec<f32>>,
+    pub voltage_drop_mv: Arc<Vec<f32>>,
+    pub current_density_a_mm2: Arc<Vec<f32>>,
+    pub power_density_mw_mm3: Arc<Vec<f32>>,
     pub temp_min_c: f32,
     pub temp_max_c: f32,
     pub max_drop_mv: f32,
@@ -61,6 +71,7 @@ pub struct SimFrameSnapshot {
     pub hotpaths: Vec<HotpathReport>,
     pub progress: JobProgress,
     pub used_gpu: bool,
+    pub heatmap_dirty: bool,
     pub done: bool,
 }
 
@@ -90,6 +101,15 @@ struct ThermalParamsUniform {
     omega_th: f32,
     _pad1: f32,
     _pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ThermalReduceParamsUniform {
+    cell_count: u32,
+    probe_index_count: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -124,29 +144,36 @@ fn precompute_thermal(grid: &SimGrid, env: &ThermalEnvironment) -> ThermalPrecom
     let mut g_xy = vec![0.0f32; n];
     let mut g_z_down = vec![0.0f32; n];
 
-    for l in 0..grid.num_layers {
-        let fr4_t = grid.layer_fr4_thickness_m[l] as f64;
-        let g_z = if l + 1 < grid.num_layers {
-            (grid.k_fr4_z as f64 * area / grid.dz_m[l] as f64) as f32
-        } else {
-            0.0
-        };
-        for y in 0..ny {
+    // Parallelize cell thermal property precomputation across all layers & rows.
+    inv_cap
+        .par_chunks_mut(nx)
+        .zip(g_xy.par_chunks_mut(nx))
+        .zip(g_z_down.par_chunks_mut(nx))
+        .enumerate()
+        .for_each(|(row_g, ((cap_row, gxy_row), gz_row))| {
+            let l = row_g / ny;
+            let y = row_g % ny;
+            let base = l * plane + y * nx;
+            let fr4_t = grid.layer_fr4_thickness_m[l] as f64;
+            let g_z = if l + 1 < grid.num_layers {
+                (grid.k_fr4_z as f64 * area / grid.dz_m[l] as f64) as f32
+            } else {
+                0.0
+            };
             for x in 0..nx {
-                let idx = l * plane + y * nx + x;
+                let idx = base + x;
                 let cu_t = if grid.copper_mask[idx] != 0 {
                     grid.cu_thickness_m[idx] as f64
                 } else {
                     0.0
                 };
                 let c_th = area * (grid.rho_cp_fr4 as f64 * fr4_t + grid.rho_cp_cu as f64 * cu_t);
-                inv_cap[idx] = (1.0 / c_th.max(1e-9)) as f32;
+                cap_row[x] = (1.0 / c_th.max(1e-9)) as f32;
                 let k_eff_t = grid.k_fr4_xy as f64 * fr4_t + grid.k_cu as f64 * cu_t;
-                g_xy[idx] = k_eff_t as f32;
-                g_z_down[idx] = g_z;
+                gxy_row[x] = k_eff_t as f32;
+                gz_row[x] = g_z;
             }
-        }
-    }
+        });
 
     let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
     for link in &grid.via_links {
@@ -213,20 +240,37 @@ pub fn solve_coupled_thermal(
     let mut temp = vec![config.env.ambient_c; n];
     let mut last_ir: Option<IrDropResult> = None;
 
-    if !config.thermal_only {
+    // Persistent IR-drop solver session: runs BFS & compiles GPU pipeline ONCE and keeps
+    // `voltage` warm in VRAM across all coupling steps.
+    let mut ir_session = if !config.thermal_only {
         let mut ir_cfg = config.ir_config.clone();
         ir_cfg.load_factor = config.load_waveform.factor_at(0.0);
-        let ir = solve_ir_drop(ctx, grid, &ir_cfg, Some(&temp), None, cancel)?;
+        let mut session = IrSolverSession::new(ctx, grid, &ir_cfg, Some(&temp))?;
+        let ir = session.solve_step(grid, &ir_cfg, Some(&temp), false, cancel)?;
         last_ir = Some(ir);
-    }
+        Some(session)
+    } else {
+        None
+    };
 
     let mut power_w = build_total_power(grid, last_ir.as_ref());
     let used_gpu = ctx.gpu.is_some();
 
-    let mut gpu_state = ctx
-        .gpu
-        .as_ref()
-        .map(|gpu| GpuThermalState::new(gpu, grid, &pre, &config.env, &temp, &power_w));
+    let temp_probe_plan = ProbeGatherPlan::build(grid, probes, false);
+    let mut cached_ir_probe_samples = evaluate_ir_probes(grid, last_ir.as_ref(), probes);
+    let zero_field = Arc::new(vec![0.0f32; n]);
+
+    let mut gpu_state = ctx.gpu.as_ref().map(|gpu| {
+        GpuThermalState::new(
+            gpu,
+            grid,
+            &pre,
+            &config.env,
+            &temp,
+            &power_w,
+            &temp_probe_plan,
+        )
+    });
 
     let mut t_cur = 0.0f64;
     let mut next_sample_t = 0.0f64;
@@ -234,10 +278,57 @@ pub fn solve_coupled_thermal(
     let mut steps_executed = 0u64;
     let mut temp_prev = temp.clone();
 
+    let mut last_temp_arc = Arc::new(temp.clone());
+    let mut last_element_metrics = build_element_metrics(grid, &temp, last_ir.as_ref());
+    let mut last_full_heatmap_at = Instant::now() - FULL_HEATMAP_INTERVAL;
+    let mut temp_host_valid = true;
+    let mut force_full_heatmap = true;
+    let mut last_minmax = (config.env.ambient_c, config.env.ambient_c);
+    let mut last_ir_peak_temp_c = config.env.ambient_c;
+    let mut last_ir_load_factor = config.load_waveform.factor_at(0.0);
+
+    let streaming = stream_tx.is_some();
+
     while t_cur <= duration_s + 1e-9 {
         cancel.check()?;
+        let is_done = t_cur >= duration_s - 1e-9;
 
-        if t_cur >= next_sample_t - 1e-9 || t_cur >= duration_s - 1e-9 {
+        if streaming && (t_cur >= next_sample_t - 1e-9 || is_done) {
+            let need_full_heatmap =
+                is_done || force_full_heatmap || last_full_heatmap_at.elapsed() >= FULL_HEATMAP_INTERVAL;
+
+            let (temp_min_c, temp_max_c, temp_probe_samples) = if need_full_heatmap {
+                if !temp_host_valid
+                    && let Some(gs) = gpu_state.as_ref()
+                {
+                    gs.readback(&mut temp)?;
+                    temp_host_valid = true;
+                }
+                let (mn, mx) = parallel_minmax(&temp);
+                last_minmax = (mn, mx);
+                last_temp_arc = Arc::new(temp.clone());
+                last_element_metrics = build_element_metrics(grid, &temp, last_ir.as_ref());
+                last_full_heatmap_at = Instant::now();
+                force_full_heatmap = false;
+                let ps = evaluate_probes(grid, &temp, probes, false);
+                (mn, mx, ps)
+            } else if let Some(gs) = gpu_state.as_ref() {
+                // Lightweight GPU-side min/max + probe gather (<= 8-32 KB PCIe readback).
+                let (mn, mx, gathered) = gs.readback_light_stats(&temp_probe_plan)?;
+                last_minmax = (mn, mx);
+                let ps = if temp_probe_plan.is_empty() {
+                    Vec::new()
+                } else {
+                    temp_probe_plan.evaluate_from_gathered(&gathered)
+                };
+                (mn, mx, ps)
+            } else {
+                let (mn, mx) = parallel_minmax(&temp);
+                last_minmax = (mn, mx);
+                let ps = evaluate_probes(grid, &temp, probes, false);
+                (mn, mx, ps)
+            };
+
             let progress = JobProgress::new(
                 if config.thermal_only {
                     "Transient Thermal (Implicit)"
@@ -249,33 +340,77 @@ pub fn solve_coupled_thermal(
             );
 
             if let Some(tx) = stream_tx {
-                let snap = build_snapshot(
-                    grid,
-                    t_cur,
-                    &temp,
-                    last_ir.as_ref(),
-                    probes,
+                let mut probe_samples =
+                    Vec::with_capacity(temp_probe_samples.len() + cached_ir_probe_samples.len());
+                for (pid, val) in temp_probe_samples {
+                    probe_samples.push((pid, FieldQuantity::TemperatureC, val));
+                }
+                probe_samples.extend_from_slice(&cached_ir_probe_samples);
+
+                let snap = SimFrameSnapshot {
+                    sim_time_s: t_cur,
+                    temperature_c: Arc::clone(&last_temp_arc),
+                    voltage_v: last_ir
+                        .as_ref()
+                        .map(|r| Arc::clone(&r.voltage_v))
+                        .unwrap_or_else(|| Arc::clone(&zero_field)),
+                    voltage_drop_mv: last_ir
+                        .as_ref()
+                        .map(|r| Arc::clone(&r.voltage_drop_mv))
+                        .unwrap_or_else(|| Arc::clone(&zero_field)),
+                    current_density_a_mm2: last_ir
+                        .as_ref()
+                        .map(|r| Arc::clone(&r.current_density_a_mm2))
+                        .unwrap_or_else(|| Arc::clone(&zero_field)),
+                    power_density_mw_mm3: last_ir
+                        .as_ref()
+                        .map(|r| Arc::clone(&r.power_density_mw_mm3))
+                        .unwrap_or_else(|| Arc::clone(&zero_field)),
+                    temp_min_c,
+                    temp_max_c,
+                    max_drop_mv: last_ir.as_ref().map(|r| r.max_drop_mv).unwrap_or(0.0),
+                    max_j_a_mm2: last_ir.as_ref().map(|r| r.max_j_a_mm2).unwrap_or(0.0),
+                    probe_samples,
+                    element_metrics: if need_full_heatmap {
+                        last_element_metrics.clone()
+                    } else {
+                        HashMap::new()
+                    },
+                    hotpaths: if need_full_heatmap {
+                        last_ir
+                            .as_ref()
+                            .map(|r| r.hotpaths.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
                     progress,
                     used_gpu,
-                    t_cur >= duration_s - 1e-9,
-                );
+                    heatmap_dirty: need_full_heatmap,
+                    done: is_done,
+                };
                 let _ = tx.send(snap);
             }
             next_sample_t += sample_dt;
         }
 
-        if t_cur >= duration_s - 1e-9 {
+        if is_done {
             break;
         }
 
         // Advance up to the next sample/coupling milestone using implicit Backward Euler sub-steps.
-        let target_t = next_sample_t
-            .min(if config.env.enable_electro_thermal_coupling && !config.thermal_only {
-                next_couple_t
-            } else {
-                duration_s
-            })
-            .min(duration_s);
+        // When not streaming (headless), skip intermediate sample milestones to keep the GPU
+        // saturated across entire coupling intervals without PCIe stalls.
+        let couple_target = if config.env.enable_electro_thermal_coupling && !config.thermal_only {
+            next_couple_t
+        } else {
+            duration_s
+        };
+        let target_t = if streaming {
+            next_sample_t.min(couple_target).min(duration_s)
+        } else {
+            couple_target.min(duration_s)
+        };
 
         let dt = pre.macro_dt_s as f64;
         let substeps_needed = ((target_t - t_cur) / dt).ceil().max(1.0) as u64;
@@ -287,6 +422,7 @@ pub fn solve_coupled_thermal(
             let batch = remaining.min(config.gpu_substep_batch.max(1) as u64) as u32;
             if let Some(gs) = gpu_state.as_mut() {
                 gs.step_batch(step_dt, batch, IMPLICIT_SWEEPS)?;
+                temp_host_valid = false;
             } else {
                 for _ in 0..batch {
                     cancel.check()?;
@@ -302,41 +438,73 @@ pub fn solve_coupled_thermal(
                         IMPLICIT_SWEEPS,
                     );
                 }
+                temp_host_valid = true;
             }
             steps_executed += batch as u64;
             remaining -= batch as u64;
         }
 
-        if let Some(gs) = gpu_state.as_ref() {
-            gs.readback(&mut temp)?;
-        }
         t_cur = target_t;
 
-        // 2-way electro-thermal coupling: refresh σ(T) and Joule power periodically.
+        // 2-way electro-thermal coupling: refresh σ(T) and Joule power periodically when
+        // temperature has actually shifted enough to alter copper conductivity (or load changed).
         if !config.thermal_only
             && config.env.enable_electro_thermal_coupling
             && t_cur >= next_couple_t - 1e-9
             && t_cur < duration_s - 1e-9
         {
-            let mut ir_cfg = config.ir_config.clone();
-            ir_cfg.load_factor = config.load_waveform.factor_at(t_cur as f32);
-            ir_cfg.max_iterations = ir_cfg.max_iterations.min(4000);
-            let prev_v = last_ir.as_ref().map(|r| r.voltage_v.as_slice());
-            let ir = solve_ir_drop(ctx, grid, &ir_cfg, Some(&temp), prev_v, cancel)?;
-            power_w = build_total_power(grid, Some(&ir));
-            if let Some(gs) = gpu_state.as_ref() {
-                gs.update_power(&power_w);
+            let cur_load_factor = config.load_waveform.factor_at(t_cur as f32);
+            let load_changed = (cur_load_factor - last_ir_load_factor).abs() > 1e-4;
+            let peak_temp_now = if !temp_host_valid
+                && let Some(gs) = gpu_state.as_ref()
+            {
+                let (mn, mx, _) = gs.readback_light_stats(&temp_probe_plan)?;
+                last_minmax = (mn, mx);
+                mx
+            } else {
+                parallel_minmax(&temp).1
+            };
+
+            if load_changed || (peak_temp_now - last_ir_peak_temp_c).abs() >= COUPLE_TEMP_DELTA_C {
+                if !temp_host_valid
+                    && let Some(gs) = gpu_state.as_ref()
+                {
+                    gs.readback(&mut temp)?;
+                    temp_host_valid = true;
+                }
+                let mut ir_cfg = config.ir_config.clone();
+                ir_cfg.load_factor = cur_load_factor;
+                ir_cfg.max_iterations = ir_cfg.max_iterations.min(2048);
+                if let Some(session) = ir_session.as_mut() {
+                    let ir = session.solve_step(grid, &ir_cfg, Some(&temp), true, cancel)?;
+                    power_w = build_total_power(grid, Some(&ir));
+                    if let Some(gs) = gpu_state.as_ref() {
+                        gs.update_power(&power_w);
+                    }
+                    cached_ir_probe_samples = evaluate_ir_probes(grid, Some(&ir), probes);
+                    last_ir = Some(ir);
+                    last_ir_peak_temp_c = peak_temp_now;
+                    last_ir_load_factor = cur_load_factor;
+                    force_full_heatmap = true;
+                }
             }
-            last_ir = Some(ir);
             next_couple_t += coupling_dt;
         }
     }
 
-    let (min_t, max_t) = temp
-        .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), &v| {
-            (mn.min(v), mx.max(v))
-        });
+    if !temp_host_valid
+        && let Some(gs) = gpu_state.as_ref()
+    {
+        gs.readback(&mut temp)?;
+    }
+
+    let (min_t, max_t) = if temp_host_valid {
+        parallel_minmax(&temp)
+    } else {
+        let mm = parallel_minmax(&temp);
+        let _ = last_minmax;
+        mm
+    };
 
     Ok(ThermalResult {
         final_temp_c: temp,
@@ -349,91 +517,90 @@ pub fn solve_coupled_thermal(
     })
 }
 
-fn build_total_power(grid: &SimGrid, ir: Option<&IrDropResult>) -> Vec<f32> {
-    let mut p = grid.boundaries.component_power_w.clone();
-    if let Some(res) = ir {
-        for (dst, &j) in p.iter_mut().zip(res.joule_power_w.iter()) {
-            *dst += j;
-        }
-    }
-    p
+fn parallel_minmax(values: &[f32]) -> (f32, f32) {
+    values
+        .par_iter()
+        .fold(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn, mx), &v| (mn.min(v), mx.max(v)),
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn1, mx1), (mn2, mx2)| (mn1.min(mn2), mx1.max(mx2)),
+        )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_snapshot(
+fn build_total_power(grid: &SimGrid, ir: Option<&IrDropResult>) -> Vec<f32> {
+    if let Some(res) = ir {
+        grid.boundaries
+            .component_power_w
+            .par_iter()
+            .zip(res.joule_power_w.par_iter())
+            .map(|(&c, &j)| c + j)
+            .collect()
+    } else {
+        grid.boundaries.component_power_w.clone()
+    }
+}
+
+fn evaluate_ir_probes(
     grid: &SimGrid,
-    sim_time_s: f64,
-    temp: &[f32],
     ir: Option<&IrDropResult>,
     probes: &[Probe],
-    progress: JobProgress,
-    used_gpu: bool,
-    done: bool,
-) -> SimFrameSnapshot {
-    let (temp_min_c, temp_max_c) = temp
-        .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), &v| {
-            (mn.min(v), mx.max(v))
-        });
-    let n = grid.cell_count();
-    let voltage_v = ir
-        .map(|r| r.voltage_v.clone())
-        .unwrap_or_else(|| vec![0.0; n]);
-    let voltage_drop_mv = ir
-        .map(|r| r.voltage_drop_mv.clone())
-        .unwrap_or_else(|| vec![0.0; n]);
-    let current_density_a_mm2 = ir
-        .map(|r| r.current_density_a_mm2.clone())
-        .unwrap_or_else(|| vec![0.0; n]);
-    let power_density_mw_mm3 = ir
-        .map(|r| r.power_density_mw_mm3.clone())
-        .unwrap_or_else(|| vec![0.0; n]);
-
-    let mut probe_samples = Vec::new();
-    for (pid, val) in evaluate_probes(grid, temp, probes, false) {
-        probe_samples.push((pid, FieldQuantity::TemperatureC, val));
+) -> Vec<(u32, FieldQuantity, f64)> {
+    let mut out = Vec::new();
+    let Some(r) = ir else {
+        return out;
+    };
+    if probes.is_empty() {
+        return out;
     }
-    if ir.is_some() {
-        for (pid, val) in evaluate_probes(grid, &voltage_v, probes, true) {
-            probe_samples.push((pid, FieldQuantity::VoltageV, val));
-        }
-        for (pid, val) in evaluate_probes(grid, &voltage_drop_mv, probes, true) {
-            probe_samples.push((pid, FieldQuantity::VoltageDropMv, val));
-        }
-        for (pid, val) in evaluate_probes(grid, &current_density_a_mm2, probes, true) {
-            probe_samples.push((pid, FieldQuantity::CurrentDensityAMm2, val));
-        }
-        for (pid, val) in evaluate_probes(grid, &power_density_mw_mm3, probes, true) {
-            probe_samples.push((pid, FieldQuantity::PowerDensityMwMm3, val));
-        }
+    for (pid, val) in evaluate_probes(grid, &r.voltage_v, probes, true) {
+        out.push((pid, FieldQuantity::VoltageV, val));
     }
+    for (pid, val) in evaluate_probes(grid, &r.voltage_drop_mv, probes, true) {
+        out.push((pid, FieldQuantity::VoltageDropMv, val));
+    }
+    for (pid, val) in evaluate_probes(grid, &r.current_density_a_mm2, probes, true) {
+        out.push((pid, FieldQuantity::CurrentDensityAMm2, val));
+    }
+    for (pid, val) in evaluate_probes(grid, &r.power_density_mw_mm3, probes, true) {
+        out.push((pid, FieldQuantity::PowerDensityMwMm3, val));
+    }
+    out
+}
 
+fn build_element_metrics(
+    grid: &SimGrid,
+    temp: &[f32],
+    ir: Option<&IrDropResult>,
+) -> HashMap<ElementId, ElementMetrics> {
     let mut element_metrics = ir.map(|r| r.element_metrics.clone()).unwrap_or_default();
-    for (idx, &t) in temp.iter().enumerate() {
-        if let Some(eid) = grid.owner_element[idx] {
-            let e = element_metrics.entry(eid).or_default();
-            e.temp_c = Some(e.temp_c.unwrap_or(f32::NEG_INFINITY).max(t));
-        }
-    }
 
-    SimFrameSnapshot {
-        sim_time_s,
-        temperature_c: temp.to_vec(),
-        voltage_v,
-        voltage_drop_mv,
-        current_density_a_mm2,
-        power_density_mw_mm3,
-        temp_min_c,
-        temp_max_c,
-        max_drop_mv: ir.map(|r| r.max_drop_mv).unwrap_or(0.0),
-        max_j_a_mm2: ir.map(|r| r.max_j_a_mm2).unwrap_or(0.0),
-        probe_samples,
-        element_metrics,
-        hotpaths: ir.map(|r| r.hotpaths.clone()).unwrap_or_default(),
-        progress,
-        used_gpu,
-        done,
+    // Parallel per-element peak temperature aggregation via Rayon fold + reduce.
+    let temp_peaks: HashMap<ElementId, f32> = temp
+        .par_iter()
+        .zip(grid.owner_element.par_iter())
+        .fold(HashMap::<ElementId, f32>::new, |mut map, (&t, owner)| {
+            if let Some(eid) = *owner {
+                map.entry(eid)
+                    .and_modify(|cur| *cur = cur.max(t))
+                    .or_insert(t);
+            }
+            map
+        })
+        .reduce(HashMap::new, |mut a, b| {
+            for (eid, t) in b {
+                a.entry(eid).and_modify(|cur| *cur = cur.max(t)).or_insert(t);
+            }
+            a
+        });
+
+    for (eid, t) in temp_peaks {
+        let e = element_metrics.entry(eid).or_default();
+        e.temp_c = Some(e.temp_c.unwrap_or(f32::NEG_INFINITY).max(t));
     }
+    element_metrics
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,21 +727,30 @@ fn step_thermal_implicit_cpu(
 }
 
 struct GpuThermalState {
-    device: std::sync::Arc<wgpu::Device>,
-    queue: std::sync::Arc<wgpu::Queue>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
+    reduce_minmax_pipeline: wgpu::ComputePipeline,
+    gather_probes_pipeline: wgpu::ComputePipeline,
     params_red_buf: wgpu::Buffer,
     params_black_buf: wgpu::Buffer,
     temp_prev: wgpu::Buffer,
     temp_cur: wgpu::Buffer,
     power_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
+    wg_minmax_buf: wgpu::Buffer,
+    wg_minmax_readback: wgpu::Buffer,
+    probe_values_buf: wgpu::Buffer,
+    probe_values_readback: wgpu::Buffer,
     bg_red: wgpu::BindGroup,
     bg_black: wgpu::BindGroup,
+    bg_reduce: wgpu::BindGroup,
     base_params: ThermalParamsUniform,
     wg_x: u32,
     wg_y: u32,
     wg_z: u32,
+    reduce_wg: u32,
+    probe_index_count: u32,
     cell_count: usize,
 }
 
@@ -586,6 +762,7 @@ impl GpuThermalState {
         env: &ThermalEnvironment,
         init_temp: &[f32],
         init_power: &[f32],
+        probe_plan: &ProbeGatherPlan,
     ) -> Self {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
@@ -594,6 +771,10 @@ impl GpuThermalState {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermal_implicit_rb"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/thermal.wgsl").into()),
+        });
+        let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("thermal_reduce"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/thermal_reduce.wgsl").into()),
         });
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -626,6 +807,40 @@ impl GpuThermalState {
             compilation_options: Default::default(),
             cache: None,
         });
+
+        let reduce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("thermal_reduce_bgl"),
+            entries: &[
+                buf_layout(0, wgpu::BufferBindingType::Uniform),
+                buf_layout(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(2, wgpu::BufferBindingType::Storage { read_only: false }),
+                buf_layout(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf_layout(4, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("thermal_reduce_pl"),
+            bind_group_layouts: &[Some(&reduce_bgl)],
+            immediate_size: 0,
+        });
+        let reduce_minmax_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("thermal_reduce_minmax_pipeline"),
+                layout: Some(&reduce_pl),
+                module: &reduce_shader,
+                entry_point: Some("reduce_minmax"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let gather_probes_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("thermal_gather_probes_pipeline"),
+                layout: Some(&reduce_pl),
+                module: &reduce_shader,
+                entry_point: Some("gather_probes"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         let base_params = ThermalParamsUniform {
             nx: grid.nx as u32,
@@ -708,6 +923,58 @@ impl GpuThermalState {
             mapped_at_creation: false,
         });
 
+        let reduce_wg = ((n as u32).div_ceil(256)).clamp(1, 1024);
+        let wg_minmax_bytes = (reduce_wg as usize * 8) as u64; // vec2<f32> per workgroup
+        let wg_minmax_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("th_wg_minmax"),
+            size: wg_minmax_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let wg_minmax_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("th_wg_minmax_readback"),
+            size: wg_minmax_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let probe_index_count = probe_plan.flat_indices.len() as u32;
+        let dummy_idx = [0u32];
+        let probe_idx_slice: &[u32] = if probe_plan.flat_indices.is_empty() {
+            &dummy_idx
+        } else {
+            &probe_plan.flat_indices
+        };
+        let probe_indices_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("th_probe_indices"),
+            contents: bytemuck::cast_slice(probe_idx_slice),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let probe_val_bytes = (probe_idx_slice.len() * 4) as u64;
+        let probe_values_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("th_probe_values"),
+            size: probe_val_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let probe_values_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("th_probe_values_readback"),
+            size: probe_val_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let reduce_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("th_reduce_params"),
+            contents: bytemuck::bytes_of(&ThermalReduceParamsUniform {
+                cell_count: n as u32,
+                probe_index_count,
+                _pad0: 0,
+                _pad1: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
         let mk_bg = |pbuf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("th_bg"),
@@ -730,22 +997,43 @@ impl GpuThermalState {
         let bg_red = mk_bg(&params_red_buf);
         let bg_black = mk_bg(&params_black_buf);
 
+        let bg_reduce = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("th_reduce_bg"),
+            layout: &reduce_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: reduce_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: temp_cur.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wg_minmax_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: probe_indices_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: probe_values_buf.as_entire_binding() },
+            ],
+        });
+
         Self {
             device,
             queue,
             pipeline,
+            reduce_minmax_pipeline,
+            gather_probes_pipeline,
             params_red_buf,
             params_black_buf,
             temp_prev,
             temp_cur,
             power_buf,
             readback_buf,
+            wg_minmax_buf,
+            wg_minmax_readback,
+            probe_values_buf,
+            probe_values_readback,
             bg_red,
             bg_black,
+            bg_reduce,
             base_params,
-            wg_x: (grid.nx as u32).div_ceil(16),
+            wg_x: (grid.nx as u32).div_ceil(2).div_ceil(16),
             wg_y: (grid.ny as u32).div_ceil(16),
             wg_z: grid.num_layers as u32,
+            reduce_wg,
+            probe_index_count,
             cell_count: n,
         }
     }
@@ -795,6 +1083,105 @@ impl GpuThermalState {
         self.queue.submit(Some(encoder.finish()));
         let _ = self.device.poll(wgpu::PollType::Poll);
         Ok(())
+    }
+
+    /// Reads back only GPU-reduced min/max (<= 8 KB) and active probe cells (few KB),
+    /// eliminating full-grid PCIe readbacks on high-frequency `0.1 s` graph ticks.
+    fn readback_light_stats(
+        &self,
+        probe_plan: &ProbeGatherPlan,
+    ) -> Result<(f32, f32, Vec<f32>), SimError> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("th_light_stats_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("th_reduce_minmax_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.reduce_minmax_pipeline);
+            pass.set_bind_group(0, &self.bg_reduce, &[]);
+            pass.dispatch_workgroups(self.reduce_wg, 1, 1);
+
+            if self.probe_index_count > 0 {
+                pass.set_pipeline(&self.gather_probes_pipeline);
+                pass.set_bind_group(0, &self.bg_reduce, &[]);
+                pass.dispatch_workgroups(self.probe_index_count.div_ceil(256), 1, 1);
+            }
+        }
+
+        let mm_bytes = (self.reduce_wg as usize * 8) as u64;
+        encoder.copy_buffer_to_buffer(&self.wg_minmax_buf, 0, &self.wg_minmax_readback, 0, mm_bytes);
+        let p_bytes = (self.probe_index_count as usize * 4) as u64;
+        if self.probe_index_count > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.probe_values_buf,
+                0,
+                &self.probe_values_readback,
+                0,
+                p_bytes,
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let mm_slice = self.wg_minmax_readback.slice(..);
+        let (tx_mm, rx_mm) = std::sync::mpsc::channel();
+        mm_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_mm.send(res);
+        });
+
+        let rx_p = if self.probe_index_count > 0 {
+            let p_slice = self.probe_values_readback.slice(..);
+            let (tx_p, rx_p) = std::sync::mpsc::channel();
+            p_slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_p.send(res);
+            });
+            Some(rx_p)
+        } else {
+            None
+        };
+
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        rx_mm
+            .recv()
+            .map_err(|_| SimError::GpuUnavailable("minmax readback channel dropped".into()))?
+            .map_err(|e| SimError::GpuUnavailable(format!("minmax map failed: {e}")))?;
+
+        let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+        {
+            let data = mm_slice.get_mapped_range().map_err(|e| {
+                SimError::GpuUnavailable(format!("minmax map range failed: {e}"))
+            })?;
+            let pairs: &[[f32; 2]] = bytemuck::cast_slice(&data);
+            for &[lo, hi] in pairs {
+                mn = mn.min(lo);
+                mx = mx.max(hi);
+            }
+        }
+        self.wg_minmax_readback.unmap();
+
+        let gathered = if let Some(rx_p) = rx_p {
+            rx_p.recv()
+                .map_err(|_| SimError::GpuUnavailable("probe readback channel dropped".into()))?
+                .map_err(|e| SimError::GpuUnavailable(format!("probe map failed: {e}")))?;
+            let p_slice = self.probe_values_readback.slice(..);
+            let vals = {
+                let data = p_slice.get_mapped_range().map_err(|e| {
+                    SimError::GpuUnavailable(format!("probe map range failed: {e}"))
+                })?;
+                let floats: &[f32] = bytemuck::cast_slice(&data);
+                floats[..probe_plan.flat_indices.len()].to_vec()
+            };
+            self.probe_values_readback.unmap();
+            vals
+        } else {
+            Vec::new()
+        };
+
+        Ok((mn, mx, gathered))
     }
 
     fn readback(&self, dst: &mut [f32]) -> Result<(), SimError> {
