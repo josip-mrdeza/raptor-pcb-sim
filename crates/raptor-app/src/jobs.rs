@@ -47,6 +47,7 @@ pub struct JobManager {
     active_cancel: Option<CancellationToken>,
     pub active_label: Option<String>,
     pub progress: Option<JobProgress>,
+    started_at: Option<std::time::Instant>,
 }
 
 impl JobManager {
@@ -58,6 +59,7 @@ impl JobManager {
             active_cancel: None,
             active_label: None,
             progress: None,
+            started_at: None,
         }
     }
 
@@ -75,13 +77,31 @@ impl JobManager {
         self.active_cancel = None;
         self.active_label = None;
         self.progress = None;
+        self.started_at = None;
     }
 
     pub fn poll_events(&mut self) -> Vec<JobEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             match &ev {
-                JobEvent::Progress(p) => self.progress = Some(p.clone()),
+                JobEvent::Progress(p) => {
+                    let mut prog = p.clone();
+                    if prog.eta_seconds.is_none()
+                        && prog.fraction >= 0.12
+                        && prog.fraction < 0.999
+                        && let Some(t0) = self.started_at
+                    {
+                        let elapsed = t0.elapsed().as_secs_f32();
+                        if elapsed >= 0.3 {
+                            prog.eta_seconds =
+                                Some((elapsed * (1.0 - prog.fraction) / prog.fraction).max(0.0));
+                        }
+                    }
+                    self.progress = Some(prog);
+                }
+                JobEvent::SimFrame(snap) => {
+                    self.progress = Some(snap.progress.clone());
+                }
                 JobEvent::ProjectLoaded { .. }
                 | JobEvent::SceneRebuilt { .. }
                 | JobEvent::SimFinished { .. }
@@ -101,8 +121,9 @@ impl JobManager {
         let lbl = label.into();
         let token = CancellationToken::new();
         self.active_label = Some(lbl.clone());
-        self.progress = Some(JobProgress::new(lbl, 0.05, "Starting…"));
+        self.progress = Some(JobProgress::new(lbl, 0.02, "Starting…"));
         self.active_cancel = Some(token.clone());
+        self.started_at = Some(std::time::Instant::now());
         token
     }
 
@@ -241,14 +262,20 @@ impl JobManager {
 
         thread::spawn(move || {
             let budget = VramBudget::from_capabilities(&compute.capabilities, prefs.vram_budget_pct);
+            let raster_detail = if compute.is_gpu() {
+                "Rasterizing multi-layer PCB grid (GPU)…"
+            } else {
+                "Rasterizing multi-layer PCB grid (CPU)…"
+            };
             let _ = tx.send(JobEvent::Progress(JobProgress::new(
                 &label,
-                0.05,
-                "Rasterizing multi-layer PCB grid…",
+                0.02,
+                raster_detail,
             )));
             ctx.request_repaint();
 
-            let grid = match SimGrid::build(
+            let grid = match SimGrid::build_with_context(
+                Some(&compute),
                 &project,
                 &MaterialLibrary::default_engineering(),
                 prefs.sim_defaults.cell_size_mm,
@@ -271,6 +298,16 @@ impl JobManager {
                 }
             };
             let _ = tx.send(JobEvent::SimGridReady { grid: grid.clone() });
+            let _ = tx.send(JobEvent::Progress(JobProgress::new(
+                &label,
+                0.06,
+                if solver == SolverId::TransientThermal {
+                    "Initializing GPU thermal solver…"
+                } else {
+                    "Solving initial DC IR-drop…"
+                },
+            )));
+            ctx.request_repaint();
 
             let mut env = project.boundary_conditions.thermal_env.clone();
             env.ambient_c = prefs.sim_defaults.thermal_ambient_c;

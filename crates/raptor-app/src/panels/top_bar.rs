@@ -1,5 +1,6 @@
 use crate::app::RaptorApp;
 use crate::camera::CameraPreset;
+use crate::panels::status_bar::format_eta;
 use crate::theme::hex_to_color32;
 use egui::{Color32, RichText, Ui};
 use sim_engine::all_solvers;
@@ -62,6 +63,17 @@ pub fn draw_top_bar(app: &mut RaptorApp, ui: &mut Ui) {
                 .clicked()
             {
                 app.jobs.cancel_active();
+            }
+            if let Some(prog) = &app.jobs.progress {
+                let pct = (prog.fraction * 100.0).clamp(0.0, 100.0);
+                let eta = format_eta(prog.eta_seconds);
+                ui.label(
+                    RichText::new(format!("{pct:.0}% • {eta}"))
+                        .monospace()
+                        .small()
+                        .color(accent_sec),
+                )
+                .on_hover_text(format!("{} — {}", prog.stage, prog.detail));
             }
         } else {
             let can_run = app.project.is_some();
