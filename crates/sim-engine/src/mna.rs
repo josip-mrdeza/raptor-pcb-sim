@@ -678,11 +678,11 @@ pub fn solve_transient_mna(
     };
 
     // Initial state: DC operating point if requested, otherwise zero-state startup.
-    if config.start_from_dc_op {
-        if let Some((x0, st0)) = solve_step_nr(Method::Dc, 0.0, 1.0, &x, &states) {
-            x = x0;
-            states = st0;
-        }
+    if config.start_from_dc_op
+        && let Some((x0, st0)) = solve_step_nr(Method::Dc, 0.0, 1.0, &x, &states)
+    {
+        x = x0;
+        states = st0;
     }
     record_sample(0.0, &x, &states, &mut pins_map, &mut elem_map, &mut comp_p_accum, 0.0);
 

@@ -168,9 +168,10 @@ fn parse_single_si_token(tok: &str, kind: SiUnitKind) -> Option<f64> {
             if rest_after_frac.is_empty() {
                 return Some(val);
             }
-        } else if after_c1.is_empty() || (kind == SiUnitKind::Ohms && after_c1.eq_ignore_ascii_case("ohm")) {
-            return Some(base);
-        } else if kind == SiUnitKind::Volts && after_c1.eq_ignore_ascii_case("DC") {
+        } else if after_c1.is_empty()
+            || (kind == SiUnitKind::Ohms && after_c1.eq_ignore_ascii_case("ohm"))
+            || (kind == SiUnitKind::Volts && after_c1.eq_ignore_ascii_case("DC"))
+        {
             return Some(base);
         }
     }
@@ -788,22 +789,21 @@ fn classify_mosfet_pins(pins: &[ComponentPin], lib_low: &str) -> Option<(usize, 
     }
 
     // PowerPAK / PDFN5x6 / TDSON-8 / SO-8 power MOSFET: 1-3 = S, 4 = G, 5-8 = D
-    if lib_low.contains("so-8")
+    if (lib_low.contains("so-8")
         || lib_low.contains("tdson")
         || lib_low.contains("powerpak")
         || lib_low.contains("dfn")
-        || lib_low.contains("pqfn")
+        || lib_low.contains("pqfn"))
+        && let (Some(g), Some(d), Some(s)) = (find("4"), find("5"), find("1"))
     {
-        if let (Some(g), Some(d), Some(s)) = (find("4"), find("5"), find("1")) {
-            return Some((g, d, s));
-        }
+        return Some((g, d, s));
     }
 
     // SOT-23 MOSFET: 1 = G, 2 = S, 3 = D
-    if lib_low.contains("sot-23") {
-        if let (Some(g), Some(s), Some(d)) = (find("1"), find("2"), find("3")) {
-            return Some((g, d, s));
-        }
+    if lib_low.contains("sot-23")
+        && let (Some(g), Some(s), Some(d)) = (find("1"), find("2"), find("3"))
+    {
+        return Some((g, d, s));
     }
 
     // TO-252 / TO-263 / TO-220 MOSFET: 1 = G, 2 = D, 3 = S
