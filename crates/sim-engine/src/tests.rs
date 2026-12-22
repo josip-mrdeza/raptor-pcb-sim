@@ -1387,3 +1387,390 @@ fn test_mna_demo_buck_board_deduplicated_pin_waveforms() {
     let i_max = c1_p1.current_a.iter().map(|&(_, y)| y).fold(f64::NEG_INFINITY, f64::max);
     assert!(i_max - i_min > 1e-3, "expected non-flat transient current curve on C1.1 ({i_min}..{i_max})");
 }
+
+#[test]
+fn test_sparse_lu_matches_dense_and_handles_zero_diag_mna() {
+    use crate::sparse_lu::{SparseMatrix, solve_dense_f64, solve_sparse_mna};
+
+    // Build a 64x64 sparse saddle-point MNA matrix: 48 conductance nodes + 16 inductor branch rows
+    // with ZERO diagonal entries on the branch rows to verify threshold pivoting stability.
+    let n_nodes = 48usize;
+    let n_br = 16usize;
+    let n = n_nodes + n_br;
+    let mut sp = SparseMatrix::new(n);
+    let mut dense = vec![0.0f64; n * n];
+    let mut rhs = vec![0.0f64; n];
+
+    let mut add = |r: usize, c: usize, v: f64| {
+        sp.add(r, c, v);
+        dense[r * n + c] += v;
+    };
+
+    for (i, rhs_slot) in rhs.iter_mut().enumerate().take(n_nodes) {
+        add(i, i, 0.25 + (i as f64) * 0.01);
+        if i + 1 < n_nodes {
+            let g = 1.5 + ((i * 7) % 5) as f64 * 0.2;
+            add(i, i, g);
+            add(i + 1, i + 1, g);
+            add(i, i + 1, -g);
+            add(i + 1, i, -g);
+        }
+        *rhs_slot = ((i as f64) * 0.37).sin() * 5.0;
+    }
+    for b in 0..n_br {
+        let br = n_nodes + b;
+        let na = b * 2;
+        let nb = b * 2 + 1;
+        add(na, br, 1.0);
+        add(br, na, 1.0);
+        add(nb, br, -1.0);
+        add(br, nb, -1.0);
+        // Zero diagonal on even branches to stress pivoting!
+        if b % 2 == 1 {
+            add(br, br, -0.05);
+        }
+        rhs[br] = (b as f64) * 0.1 - 0.5;
+    }
+
+    let x_sp = solve_sparse_mna(n, &sp, &rhs).expect("sparse LU solve");
+    let mut rhs_d = rhs.clone();
+    let x_d = solve_dense_f64(n, &mut dense, &mut rhs_d).expect("dense solve");
+
+    let mut max_rel = 0.0f64;
+    for i in 0..n {
+        let err = (x_sp[i] - x_d[i]).abs() / x_d[i].abs().max(1.0);
+        max_rel = max_rel.max(err);
+    }
+    assert!(
+        max_rel < 1e-11,
+        "sparse LU diverged from dense solver: max_rel={max_rel:e}"
+    );
+}
+
+#[test]
+fn test_copper_trace_resistance_limits_capacitor_inrush_and_matches_kcl() {
+    use pcb_core::*;
+    let mut stackup = Stackup {
+        layers: vec![StackupLayer {
+            id: 0,
+            name: "F.Cu".into(),
+            kind: LayerKind::Copper,
+            thickness_mm: 0.035,
+            z_bottom_mm: 1.565,
+            z_top_mm: 1.6,
+            material_id: "copper".into(),
+            color: HexColor::from_rgb(0xE0, 0x5A, 0x5A),
+        }],
+        total_thickness_mm: 1.6,
+    };
+    stackup.recompute_z_positions();
+
+    let mut p_c1_1 = make_mna_pad(1, 1, "1", 2);
+    p_c1_1.pos_mm = [40.0, 0.0];
+    let mut p_c1_2 = make_mna_pad(2, 1, "2", 1);
+    p_c1_2.pos_mm = [40.0, 5.0];
+    let mut p_src = make_mna_pad(3, 2, "1", 2);
+    p_src.pos_mm = [0.0, 0.0];
+    let mut p_gnd = make_mna_pad(4, 2, "2", 1);
+    p_gnd.pos_mm = [0.0, 5.0];
+
+    // 40 mm × 0.1 mm trace (35 µm Cu) -> R_trace ≈ 0.04 / (5.8e7 * 1e-4 * 3.5e-5) ≈ 0.197 Ω each way
+    let mut proj = PcbProject {
+        name: "trace_inrush".into(),
+        stackup,
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "C1", "47uF", "Device:C"),
+            make_mna_fp(2, "J1", "Conn_01x02", "Connector:Conn"),
+        ],
+        pads: vec![p_c1_1, p_c1_2, p_src, p_gnd],
+        segments: vec![
+            TraceSegment { id: 10, uuid: String::new(), start_mm: [0.0, 0.0], end_mm: [20.0, 0.0], width_mm: 0.10, layer_name: "F.Cu".into(), net_id: 2 },
+            TraceSegment { id: 11, uuid: String::new(), start_mm: [20.0, 0.0], end_mm: [40.0, 0.0], width_mm: 0.10, layer_name: "F.Cu".into(), net_id: 2 },
+            TraceSegment { id: 20, uuid: String::new(), start_mm: [40.0, 5.0], end_mm: [0.0, 5.0], width_mm: 0.10, layer_name: "F.Cu".into(), net_id: 1 },
+        ],
+        ..Default::default()
+    };
+    proj.footprints[0].properties.insert("ESR".into(), "0.08R".into());
+    proj.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "VIN".into(),
+        net_id: 2,
+        footprint_id: Some(2),
+        pad_id: Some(3),
+        voltage_v: 10.0,
+        series_resistance_ohm: 0.05,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+    proj.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "GND".into(),
+        net_id: 1,
+        footprint_id: Some(2),
+        pad_id: Some(4),
+        voltage_v: 0.0,
+        series_resistance_ohm: 0.0,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+
+    let cfg = crate::MnaConfig {
+        start_from_dc_op: false,
+        source_rise_s: 0.0, // hard step so peak current = V / R_total
+        transient_window_s: Some(5e-4),
+        total_duration_s: 5e-4,
+        ..Default::default()
+    };
+    let res = crate::solve_transient_mna(&proj, &cfg, &CancellationToken::new()).expect("mna trace inrush");
+    assert!(res.converged);
+
+    let r_trace_each = 0.040 / (5.8e7 * 1e-4 * 3.5e-5);
+    let r_total = 0.05 + 0.08 + 2.0 * r_trace_each;
+    let i_expected_peak = 10.0 / r_total;
+    let c1_p1 = res.circuit_ts.pin(1, "1").expect("C1.1");
+    let got_peak = c1_p1.current_a.iter().map(|&(_, i)| i.abs()).fold(0.0f64, f64::max);
+    let rel_err = (got_peak - i_expected_peak).abs() / i_expected_peak;
+    assert!(
+        rel_err < 0.05,
+        "Expected trace+ESR+src limited peak ~{i_expected_peak:.3} A, got {got_peak:.3} A (err={:.2}%)",
+        rel_err * 100.0
+    );
+
+    // Every trace segment leading to C1 must match C1.1's exact KCL current waveform.
+    for seg_id in [10u32, 11u32] {
+        let ew = res.circuit_ts.elements.get(&ElementId::Segment(seg_id)).expect("segment waveform");
+        assert_eq!(ew.current_a.len(), c1_p1.current_a.len());
+        let max_kcl_err = ew
+            .current_a
+            .iter()
+            .zip(c1_p1.current_a.iter())
+            .map(|(&(_, is), &(_, ic))| (is - ic).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_kcl_err < 1e-5,
+            "Segment {seg_id} KCL mismatch vs C1.1: {max_kcl_err:e} A"
+        );
+    }
+
+    // GND return segment carries -I_C1(t) (oriented from C1.2 -> J1.2).
+    let gnd_ew = res.circuit_ts.elements.get(&ElementId::Segment(20)).expect("GND return waveform");
+    let max_gnd_err = gnd_ew
+        .current_a
+        .iter()
+        .zip(c1_p1.current_a.iter())
+        .map(|(&(_, ig), &(_, ic))| (ig - ic).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_gnd_err < 1e-5,
+        "GND return segment KCL mismatch: {max_gnd_err:e} A"
+    );
+}
+
+#[test]
+fn test_copper_t_junction_kcl_conservation() {
+    use pcb_core::*;
+    let mut stackup = Stackup {
+        layers: vec![StackupLayer {
+            id: 0,
+            name: "F.Cu".into(),
+            kind: LayerKind::Copper,
+            thickness_mm: 0.035,
+            z_bottom_mm: 1.565,
+            z_top_mm: 1.6,
+            material_id: "copper".into(),
+            color: HexColor::from_rgb(0xE0, 0x5A, 0x5A),
+        }],
+        total_thickness_mm: 1.6,
+    };
+    stackup.recompute_z_positions();
+
+    let mut p_src = make_mna_pad(1, 1, "1", 2);
+    p_src.pos_mm = [0.0, 0.0];
+    let mut p_c1_1 = make_mna_pad(2, 2, "1", 2);
+    p_c1_1.pos_mm = [20.0, 10.0];
+    let mut p_c1_2 = make_mna_pad(3, 2, "2", 1);
+    p_c1_2.pos_mm = [20.0, 12.0];
+    let mut p_c2_1 = make_mna_pad(4, 3, "1", 2);
+    p_c2_1.pos_mm = [20.0, -10.0];
+    let mut p_c2_2 = make_mna_pad(5, 3, "2", 1);
+    p_c2_2.pos_mm = [20.0, -12.0];
+
+    let proj = PcbProject {
+        name: "tjunc_test".into(),
+        stackup,
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "J1", "Conn", "Connector:Conn"),
+            make_mna_fp(2, "C1", "10uF", "Device:C"),
+            make_mna_fp(3, "C2", "22uF", "Device:C"),
+        ],
+        pads: vec![p_src, p_c1_1, p_c1_2, p_c2_1, p_c2_2],
+        segments: vec![
+            // Trunk (0,0) -> (10,0)
+            TraceSegment { id: 1, uuid: String::new(), start_mm: [0.0, 0.0], end_mm: [10.0, 0.0], width_mm: 0.25, layer_name: "F.Cu".into(), net_id: 2 },
+            // Branch 1 (10,0) -> (20,10)
+            TraceSegment { id: 2, uuid: String::new(), start_mm: [10.0, 0.0], end_mm: [20.0, 10.0], width_mm: 0.25, layer_name: "F.Cu".into(), net_id: 2 },
+            // Branch 2 (10,0) -> (20,-10)
+            TraceSegment { id: 3, uuid: String::new(), start_mm: [10.0, 0.0], end_mm: [20.0, -10.0], width_mm: 0.25, layer_name: "F.Cu".into(), net_id: 2 },
+        ],
+        boundary_conditions: BoundaryConditions {
+            voltage_sources: vec![VoltageSource {
+                name: "VIN".into(),
+                net_id: 2,
+                footprint_id: Some(1),
+                pad_id: Some(1),
+                voltage_v: 5.0,
+                series_resistance_ohm: 0.1,
+                waveform: LoadWaveform::Constant,
+                enabled: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let res = crate::solve_transient_mna(&proj, &crate::MnaConfig::default(), &CancellationToken::new()).expect("mna tjunc");
+    assert!(res.converged);
+    let ew_trunk = res.circuit_ts.elements.get(&ElementId::Segment(1)).expect("trunk");
+    let ew_b1 = res.circuit_ts.elements.get(&ElementId::Segment(2)).expect("b1");
+    let ew_b2 = res.circuit_ts.elements.get(&ElementId::Segment(3)).expect("b2");
+
+    let mut max_err = 0.0f64;
+    for ((&(_, it), &(_, i1)), &(_, i2)) in ew_trunk.current_a.iter().zip(ew_b1.current_a.iter()).zip(ew_b2.current_a.iter()) {
+        max_err = max_err.max((it - (i1 + i2)).abs());
+    }
+    assert!(max_err < 1e-5, "T-junction KCL violated: max_err={max_err:e} A");
+}
+
+#[test]
+fn test_auto_infer_skips_passive_downstream_power_rails() {
+    use pcb_core::*;
+    let mut proj = PcbProject {
+        name: "passive_rails".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "/+VIN_PROT".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "/+VIN_FUSED".into(), hint: NetClassHint::Power },
+            Net { id: 4, name: "/+BUCK_OUT".into(), hint: NetClassHint::Power },
+            Net { id: 5, name: "/+BUCK_SENSED".into(), hint: NetClassHint::Power },
+            Net { id: 6, name: "/SHUNT_P".into(), hint: NetClassHint::Signal },
+            Net { id: 7, name: "/SHUNT_N".into(), hint: NetClassHint::Signal },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "F1", "15A", "Device:Fuse"),
+            make_mna_fp(2, "L1", "10uH", "Device:L"),
+            make_mna_fp(3, "R18", "2mR_2W_LVK25", "Resistor_SMD:R_Shunt_Ohmite_LVK25"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            make_mna_pad(3, 2, "1", 6), // dummy non-power
+            make_mna_pad(4, 2, "2", 4),
+            make_mna_pad(5, 3, "1", 4),
+            make_mna_pad(6, 3, "2", 6),
+            make_mna_pad(7, 3, "3", 7),
+            make_mna_pad(8, 3, "4", 5),
+        ],
+        ..Default::default()
+    };
+    proj.footprints[2].library_id = "Resistor_SMD:R_Shunt_Ohmite_LVK25".into();
+    proj.boundary_conditions = BoundaryConditions::auto_infer_defaults(&proj);
+
+    let vs_nets: Vec<u32> = proj
+        .boundary_conditions
+        .voltage_sources
+        .iter()
+        .filter(|v| v.enabled && v.voltage_v.abs() > 0.1)
+        .map(|v| v.net_id)
+        .collect();
+    assert!(vs_nets.contains(&2), "expected primary source on /+VIN_PROT");
+    assert!(!vs_nets.contains(&3), "/+VIN_FUSED behind F1 must NOT get redundant VoltageSource");
+    assert!(vs_nets.contains(&4), "expected primary source on /+BUCK_OUT");
+    assert!(!vs_nets.contains(&5), "/+BUCK_SENSED behind R18 must NOT get redundant VoltageSource");
+    for vs in &proj.boundary_conditions.voltage_sources {
+        if vs.voltage_v.abs() > 0.1 {
+            assert!(
+                vs.series_resistance_ohm >= 0.04,
+                "expected realistic non-zero source R on {}, got {}",
+                vs.name,
+                vs.series_resistance_ohm
+            );
+        }
+    }
+
+    // Verify 4-terminal Kelvin shunt R18 connects power pins 1 <-> 4 in MNA extraction.
+    let circuit = crate::extract_circuit_from_project(&proj);
+    let r18 = circuit.components.iter().find(|c| c.reference == "R18").expect("R18 extracted");
+    assert_eq!(r18.pins[0].pin_number, "1");
+    assert_eq!(r18.pins[1].pin_number, "4");
+    assert_eq!(r18.pins[0].net_id, 4);
+    assert_eq!(r18.pins[1].net_id, 5);
+}
+
+#[test]
+fn test_bms_real_board_c16_inrush_and_trace_kcl() {
+    let pcb_path = Path::new(r"C:\Users\joki\.gemini\antigravity\scratch\bms_4s_5a\bms_4s_5a.kicad_pcb");
+    if !pcb_path.exists() {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    let mut project = kicad_io::parse_kicad_pcb_file(pcb_path, &cancel).expect("parse bms pcb");
+    if let Some((doc, _)) = kicad_io::discover_and_load_schematics_for_pcb(pcb_path, &cancel).expect("discover sch") {
+        kicad_io::merge_schematic_into_pcb(&doc, &mut project);
+    }
+    // Re-infer defaults so the test reflects freshly imported BMS boards with new rules.
+    project.boundary_conditions = pcb_core::BoundaryConditions::auto_infer_defaults(&project);
+
+    let t0 = std::time::Instant::now();
+    let res = crate::solve_transient_mna(&project, &crate::MnaConfig::default(), &cancel).expect("mna bms");
+    let elapsed = t0.elapsed();
+    println!(
+        "[bms-mna] {} | {} steps | converged={} | elapsed={:.3}s",
+        res.circuit_ts.circuit_summary, res.steps_executed, res.converged, elapsed.as_secs_f64()
+    );
+    assert!(res.converged, "BMS MNA should converge: {:?}", res.warnings);
+
+    let c16 = project.footprint_by_ref("C16").expect("C16");
+    let c16_p1 = res.circuit_ts.pin(c16.id, "1").expect("C16.1");
+    let c16_pk = c16_p1.current_a.iter().map(|&(_, i)| i.abs()).fold(0.0f64, f64::max);
+    let c16_v_final = c16_p1.voltage_v.last().map(|&(_, v)| v).unwrap_or(0.0);
+    println!("[bms-mna] C16.1 peak={c16_pk:.3} A, final_V={c16_v_final:.3} V");
+
+    let r18 = project.footprint_by_ref("R18").expect("R18");
+    let r18_p1 = res.circuit_ts.pin(r18.id, "1").expect("R18.1");
+    let r18_i_last = r18_p1.current_a.last().map(|&(_, i)| i).unwrap_or(0.0);
+    let r18_pk = r18_p1.current_a.iter().map(|&(_, i)| i.abs()).fold(0.0f64, f64::max);
+    println!("[bms-mna] R18.1 peak={r18_pk:.3} A, final_I={r18_i_last:.3} A");
+
+    let buck_out_net = project.nets.iter().find(|n| n.name == "/+BUCK_OUT").map(|n| n.id).unwrap_or(0);
+    let buck_seg_wfs = project
+        .segments
+        .iter()
+        .filter(|s| s.net_id == buck_out_net)
+        .filter(|s| {
+            res.circuit_ts
+                .elements
+                .get(&pcb_core::ElementId::Segment(s.id))
+                .is_some_and(|ew| !ew.current_a.is_empty())
+        })
+        .count();
+    let total_cu_wfs = res
+        .circuit_ts
+        .elements
+        .keys()
+        .filter(|k| matches!(k, pcb_core::ElementId::Segment(_) | pcb_core::ElementId::Arc(_) | pcb_core::ElementId::Via(_)))
+        .count();
+    println!("[bms-mna] copper element waveforms: {total_cu_wfs} total, {buck_seg_wfs} on /+BUCK_OUT");
+    println!("[bms-mna] warnings: {:?}", res.warnings);
+    assert!(c16_pk > 0.05 && c16_pk < 5.0, "C16 peak current unrealistic: {c16_pk:.3} A");
+    assert!(r18_pk > 0.05, "expected real current through 4-pin Kelvin shunt R18");
+    assert!(total_cu_wfs > 100, "expected transient waveforms on PCB traces/vias");
+    assert!(buck_seg_wfs > 0, "expected transient waveforms on /+BUCK_OUT traces");
+    let max_s = if cfg!(debug_assertions) { 30.0 } else { 2.0 };
+    assert!(elapsed.as_secs_f64() < max_s, "BMS MNA took too long: {:.3}s (limit {max_s}s)", elapsed.as_secs_f64());
+}

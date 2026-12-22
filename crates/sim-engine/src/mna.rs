@@ -6,10 +6,12 @@ use crate::SimError;
 use crate::mna_extract::{
     ExtractedCircuit, ExtractedComponent, ExtractedKind, extract_circuit_from_project,
 };
+use crate::sparse_lu::{SparseMatrix, solve_sparse_mna};
 use pcb_core::{
     CancellationToken, CircuitTimeSeries, ElementId, ElementWaveform, LoadWaveform, PcbProject,
     PinWaveform,
 };
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
 const GMIN: f64 = 1e-9;
@@ -38,7 +40,7 @@ impl Default for MnaConfig {
     fn default() -> Self {
         Self {
             start_from_dc_op: false,
-            source_rise_s: 10e-6,
+            source_rise_s: 500e-6,
             transient_window_s: None,
             total_duration_s: 0.05,
             max_steps: 1200,
@@ -53,6 +55,16 @@ pub struct MnaResult {
     pub circuit_ts: CircuitTimeSeries,
     /// Settled per-pad currents [A] (split evenly across duplicate physical pads sharing a pin).
     pub pad_currents_a: HashMap<u32, f32>,
+    /// Settled per-pad voltages [V] at each physical copper sub-node.
+    pub pad_voltages_v: HashMap<u32, f32>,
+    /// Settled per-element current [A] for traces, arcs, and vias from MNA copper branches.
+    pub branch_settled_current_a: HashMap<ElementId, f32>,
+    /// Peak transient magnitude current |I| [A] for traces, arcs, and vias across the run.
+    pub branch_peak_current_a: HashMap<ElementId, f32>,
+    /// Settled per-element midpoint voltage [V] for traces, arcs, and vias.
+    pub branch_settled_voltage_v: HashMap<ElementId, f32>,
+    /// RMS Joule power loss [W] for traces, arcs, and vias across the electrical transient.
+    pub branch_rms_power_w: HashMap<ElementId, f32>,
     /// RMS electrical power dissipation per component footprint [W].
     pub component_power_w: HashMap<u32, f32>,
     /// Final/settled voltage per net [V].
@@ -80,6 +92,13 @@ struct CompState {
     /// Junction voltage from previous NR iteration for `pnjlim`.
     vd_nr: f64,
     vd_rev_nr: f64,
+}
+
+/// Per-`CopperBranch` RL reactive state carried across timesteps (Norton companion, zero extra rows).
+#[derive(Debug, Clone, Copy, Default)]
+struct CopperBranchState {
+    i_br: f64,
+    v_l: f64,
 }
 
 impl Default for CompState {
@@ -150,71 +169,6 @@ fn mosfet_channel_g(v_gs: f64, is_pmos: bool, rds_on: f64, v_th: f64, force_stat
     }
 }
 
-/// Full `f64` Gaussian elimination with partial pivoting (row-major flat slice `a[r*n + c]`).
-fn solve_linear_f64(n: usize, a: &mut [f64], b: &mut [f64]) -> Option<Vec<f64>> {
-    if n == 0 {
-        return Some(Vec::new());
-    }
-    for k in 0..n {
-        let mut pivot_row = k;
-        let mut pivot_abs = a[k * n + k].abs();
-        for r in (k + 1)..n {
-            let v = a[r * n + k].abs();
-            if v > pivot_abs {
-                pivot_abs = v;
-                pivot_row = r;
-            }
-        }
-        if pivot_abs < 1e-18 || !pivot_abs.is_finite() {
-            // Regularize tiny/singular pivot mildly to prevent solver crash on floating nets.
-            a[k * n + k] += GMIN;
-        } else if pivot_row != k {
-            for c in k..n {
-                a.swap(k * n + c, pivot_row * n + c);
-            }
-            b.swap(k, pivot_row);
-        }
-
-        let diag = a[k * n + k];
-        if diag.abs() < 1e-24 {
-            return None;
-        }
-        let inv_diag = 1.0 / diag;
-        for r in (k + 1)..n {
-            let a_rk = a[r * n + k];
-            if a_rk == 0.0 {
-                continue;
-            }
-            let factor = a_rk * inv_diag;
-            a[r * n + k] = 0.0;
-            let k_row = k * n;
-            let r_row = r * n;
-            for c in (k + 1)..n {
-                let val = a[k_row + c];
-                if val != 0.0 {
-                    a[r_row + c] -= factor * val;
-                }
-            }
-            b[r] -= factor * b[k];
-        }
-    }
-
-    let mut x = vec![0.0f64; n];
-    for r in (0..n).rev() {
-        let mut sum = b[r];
-        let row = r * n;
-        for c in (r + 1)..n {
-            sum -= a[row + c] * x[c];
-        }
-        let val = sum / a[row + r];
-        if !val.is_finite() {
-            return None;
-        }
-        x[r] = val;
-    }
-    Some(x)
-}
-
 #[inline]
 fn eval_source_voltage(vs: &crate::mna_extract::ExtractedVSource, t_s: f64, rise_s: f64, dc_op: bool) -> f64 {
     if dc_op {
@@ -273,11 +227,16 @@ fn estimate_transient_window(circuit: &ExtractedCircuit, config: &MnaConfig) -> 
     let t_elec = if let Some(explicit) = config.transient_window_s.filter(|&w| w > 1e-7) {
         explicit
     } else if taus.is_empty() {
-        (config.source_rise_s * 50.0).clamp(1e-3, 0.02)
+        (config.source_rise_s * 6.0).clamp(1e-3, 0.05)
     } else {
         taus.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let tau_dom = taus[(taus.len() * 3) / 4].clamp(1e-5, 0.05);
-        (5.0 * tau_dom).clamp(2e-3, 0.20)
+        let min_for_ramp = if config.start_from_dc_op {
+            0.0
+        } else {
+            config.source_rise_s * 6.0
+        };
+        (5.0 * tau_dom).max(min_for_ramp).clamp(2e-3, 0.20)
     };
 
     let t_elec = t_elec.min(config.total_duration_s.max(1e-6));
@@ -326,6 +285,8 @@ pub fn solve_transient_mna(
 
     let mut x = vec![0.0f64; dim];
     let mut states: Vec<CompState> = vec![CompState::default(); circuit.components.len()];
+    let mut br_states: Vec<CopperBranchState> =
+        vec![CopperBranchState::default(); circuit.copper_branches.len()];
 
     let (t_elec, dt0) = estimate_transient_window(&circuit, config);
     let rise_s = if config.start_from_dc_op {
@@ -334,28 +295,29 @@ pub fn solve_transient_mna(
         config.source_rise_s.max(0.0)
     };
 
-    // Helper: run one Newton-Raphson nonlinear solve for `(method, t_s, dt)`.
+    // Helper: run one Newton-Raphson nonlinear solve for `(method, t_s, dt)` using sparse LU.
     let solve_step_nr = |method: Method,
                          t_s: f64,
                          dt: f64,
                          x_init: &[f64],
-                         prev_states: &[CompState]|
-     -> Option<(Vec<f64>, Vec<CompState>)> {
+                         prev_states: &[CompState],
+                         prev_br: &[CopperBranchState]|
+     -> Option<(Vec<f64>, Vec<CompState>, Vec<CopperBranchState>)> {
         let mut x_cur = x_init.to_vec();
         let mut cur_states = prev_states.to_vec();
-        let mut a = vec![0.0f64; dim * dim];
+        let mut mat = SparseMatrix::new(dim);
         let mut rhs = vec![0.0f64; dim];
 
-        let stamp_g = |a: &mut [f64], na: usize, nb: usize, g: f64| {
+        let stamp_g = |mat: &mut SparseMatrix, na: usize, nb: usize, g: f64| {
             if na > 0 {
-                a[(na - 1) * dim + (na - 1)] += g;
+                mat.add(na - 1, na - 1, g);
             }
             if nb > 0 {
-                a[(nb - 1) * dim + (nb - 1)] += g;
+                mat.add(nb - 1, nb - 1, g);
             }
             if na > 0 && nb > 0 {
-                a[(na - 1) * dim + (nb - 1)] -= g;
-                a[(nb - 1) * dim + (na - 1)] -= g;
+                mat.add(na - 1, nb - 1, -g);
+                mat.add(nb - 1, na - 1, -g);
             }
         };
         let stamp_i = |rhs: &mut [f64], na: usize, nb: usize, i_from_a_to_b: f64| {
@@ -372,19 +334,19 @@ pub fn solve_transient_mna(
         };
 
         for iter in 0..MAX_NR_ITERS {
-            a.fill(0.0);
+            mat.clear();
             rhs.fill(0.0);
 
             // GMIN floor to keep matrix nonsingular for disconnected copper islands.
             for n in 0..num_nodes {
-                a[n * dim + n] += GMIN;
+                mat.add(n, n, GMIN);
             }
 
             // Stamp voltage sources via series resistance Norton equivalent.
             for vs in &circuit.v_sources {
                 let v_src = eval_source_voltage(vs, t_s, rise_s, method == Method::Dc);
                 let g_s = 1.0 / vs.series_r_ohm.max(1e-3);
-                stamp_g(&mut a, vs.node, 0, g_s);
+                stamp_g(&mut mat, vs.node, 0, g_s);
                 stamp_i(&mut rhs, 0, vs.node, g_s * v_src);
             }
 
@@ -407,6 +369,26 @@ pub fn solve_transient_mna(
                 }
             }
 
+            // Stamp distributed PCB copper RL branches via exact Norton companion (zero extra rows).
+            for (bi, br) in circuit.copper_branches.iter().enumerate() {
+                let st_p = prev_br[bi];
+                let (g_eq, i_hist) = if br.l_h <= 1e-14 || method == Method::Dc {
+                    (1.0 / br.r_ohm.max(1e-4), 0.0)
+                } else if method == Method::BackwardEuler {
+                    let g_l = br.l_h / dt;
+                    let geq = 1.0 / (br.r_ohm + g_l).max(1e-4);
+                    (geq, geq * g_l * st_p.i_br)
+                } else {
+                    let g_l = 2.0 * br.l_h / dt;
+                    let geq = 1.0 / (br.r_ohm + g_l).max(1e-4);
+                    (geq, geq * (g_l * st_p.i_br + st_p.v_l))
+                };
+                stamp_g(&mut mat, br.node_a, br.node_b, g_eq);
+                if i_hist != 0.0 {
+                    stamp_i(&mut rhs, br.node_a, br.node_b, i_hist);
+                }
+            }
+
             // Stamp components.
             for (ci, comp) in circuit.components.iter().enumerate() {
                 let st_prev = &prev_states[ci];
@@ -414,7 +396,7 @@ pub fn solve_transient_mna(
                     ExtractedKind::Resistor { r_ohm } | ExtractedKind::Fuse { r_ohm } => {
                         let na = comp.pins[0].node;
                         let nb = comp.pins[1].node;
-                        stamp_g(&mut a, na, nb, 1.0 / r_ohm.max(1e-4));
+                        stamp_g(&mut mat, na, nb, 1.0 / r_ohm.max(1e-4));
                     }
                     ExtractedKind::Capacitor { c_f, esr_ohm } => {
                         let na = comp.pins[0].node;
@@ -422,12 +404,12 @@ pub fn solve_transient_mna(
                         match method {
                             Method::Dc => {
                                 // Open circuit + tiny leakage
-                                stamp_g(&mut a, na, nb, 1e-8);
+                                stamp_g(&mut mat, na, nb, 1e-8);
                             }
                             Method::BackwardEuler => {
                                 let g_eq = 1.0 / (esr_ohm + dt / c_f);
                                 let i_hist = g_eq * st_prev.v_cap;
-                                stamp_g(&mut a, na, nb, g_eq);
+                                stamp_g(&mut mat, na, nb, g_eq);
                                 stamp_i(&mut rhs, nb, na, i_hist);
                             }
                             Method::Trapezoidal => {
@@ -435,7 +417,7 @@ pub fn solve_transient_mna(
                                 let g_eq = 1.0 / (esr_ohm + half_dt_c);
                                 let v_hist = st_prev.v_cap + half_dt_c * st_prev.i_cap;
                                 let i_hist = g_eq * v_hist;
-                                stamp_g(&mut a, na, nb, g_eq);
+                                stamp_g(&mut mat, na, nb, g_eq);
                                 stamp_i(&mut rhs, nb, na, i_hist);
                             }
                         }
@@ -445,26 +427,26 @@ pub fn solve_transient_mna(
                         let nb = comp.pins[1].node;
                         let br = ind_branch_idx[ci]?;
                         if na > 0 {
-                            a[(na - 1) * dim + br] += 1.0;
-                            a[br * dim + (na - 1)] += 1.0;
+                            mat.add(na - 1, br, 1.0);
+                            mat.add(br, na - 1, 1.0);
                         }
                         if nb > 0 {
-                            a[(nb - 1) * dim + br] -= 1.0;
-                            a[br * dim + (nb - 1)] -= 1.0;
+                            mat.add(nb - 1, br, -1.0);
+                            mat.add(br, nb - 1, -1.0);
                         }
                         match method {
                             Method::Dc => {
-                                a[br * dim + br] -= dcr_ohm.max(1e-4);
+                                mat.add(br, br, -dcr_ohm.max(1e-4));
                                 rhs[br] = 0.0;
                             }
                             Method::BackwardEuler => {
                                 let g_l = l_h / dt;
-                                a[br * dim + br] -= dcr_ohm + g_l;
+                                mat.add(br, br, -(dcr_ohm + g_l));
                                 rhs[br] = -g_l * st_prev.i_ind;
                             }
                             Method::Trapezoidal => {
                                 let g_l = 2.0 * l_h / dt;
-                                a[br * dim + br] -= dcr_ohm + g_l;
+                                mat.add(br, br, -(dcr_ohm + g_l));
                                 rhs[br] = -g_l * st_prev.i_ind - st_prev.v_ind;
                             }
                         }
@@ -489,10 +471,9 @@ pub fn solve_transient_mna(
                                 pnjlim(va_b, vd_old, v_te, v_crit)
                             };
                             let (i_d, g_d) = diode_eval(vd, is_a, n_ideality);
-                            // Effective series resistance linearization: G_eff = 1/(1/g_d + r_series)
                             let g_eff = g_d / (1.0 + g_d * r_series);
                             let i_eq = (i_d - g_d * vd) / (1.0 + g_d * r_series);
-                            stamp_g(&mut a, na, nb, g_eff);
+                            stamp_g(&mut mat, na, nb, g_eff);
                             if sign > 0.0 {
                                 stamp_i(&mut rhs, na, nb, i_eq);
                             } else {
@@ -528,10 +509,10 @@ pub fn solve_transient_mna(
                         let nd = comp.pins[drain_pin_idx].node;
                         let ns = comp.pins[source_pin_idx].node;
                         // Very high gate input resistance
-                        stamp_g(&mut a, ng, ns, 1e-8);
+                        stamp_g(&mut mat, ng, ns, 1e-8);
                         let v_gs = node_v(&x_cur, ng) - node_v(&x_cur, ns);
                         let g_ch = mosfet_channel_g(v_gs, is_pmos, rds_on, v_th, force_state);
-                        stamp_g(&mut a, nd, ns, g_ch);
+                        stamp_g(&mut mat, nd, ns, g_ch);
 
                         // Body diode (S -> D for NMOS, D -> S for PMOS)
                         let (ba, bc) = if is_pmos { (nd, ns) } else { (ns, nd) };
@@ -547,14 +528,14 @@ pub fn solve_transient_mna(
                         let (i_d, g_d) = diode_eval(vd, is_b, 1.3);
                         let g_eff = g_d / (1.0 + g_d * 0.05);
                         let i_eq = (i_d - g_d * vd) / (1.0 + g_d * 0.05);
-                        stamp_g(&mut a, ba, bc, g_eff);
+                        stamp_g(&mut mat, ba, bc, g_eff);
                         stamp_i(&mut rhs, ba, bc, i_eq);
                         cur_states[ci].vd_nr = vd;
                     }
                 }
             }
 
-            let x_new = solve_linear_f64(dim, &mut a, &mut rhs)?;
+            let x_new = solve_sparse_mna(dim, &mat, &rhs)?;
             let max_dv = x_new
                 .iter()
                 .zip(x_cur.iter())
@@ -614,13 +595,40 @@ pub fn solve_transient_mna(
                         _ => {}
                     }
                 }
-                return Some((x_cur, cur_states));
+                // Commit copper branch RL states.
+                let mut cur_br = vec![CopperBranchState::default(); circuit.copper_branches.len()];
+                for (bi, br) in circuit.copper_branches.iter().enumerate() {
+                    let v_ab = node_v(&x_cur, br.node_a) - node_v(&x_cur, br.node_b);
+                    let st_p = prev_br[bi];
+                    let i_new = if br.l_h <= 1e-14 || method == Method::Dc {
+                        v_ab / br.r_ohm.max(1e-4)
+                    } else if method == Method::BackwardEuler {
+                        let g_l = br.l_h / dt;
+                        let geq = 1.0 / (br.r_ohm + g_l).max(1e-4);
+                        geq * (v_ab + g_l * st_p.i_br)
+                    } else {
+                        let g_l = 2.0 * br.l_h / dt;
+                        let geq = 1.0 / (br.r_ohm + g_l).max(1e-4);
+                        geq * (v_ab + g_l * st_p.i_br + st_p.v_l)
+                    };
+                    let v_l_new = if br.l_h <= 1e-14 || method == Method::Dc {
+                        0.0
+                    } else {
+                        v_ab - br.r_ohm * i_new
+                    };
+                    cur_br[bi] = CopperBranchState {
+                        i_br: i_new,
+                        v_l: v_l_new,
+                    };
+                }
+                return Some((x_cur, cur_states, cur_br));
             }
         }
         None
     };
 
-    // Prepare deduplicated PinWaveform storage for all extracted components.
+    // Prepare deduplicated PinWaveform storage for all extracted components and ElementWaveform
+    // storage for all components and non-virtual copper elements (segments, arcs, vias).
     let mut pins_map: BTreeMap<(u32, String), PinWaveform> = BTreeMap::new();
     let mut elem_map: BTreeMap<ElementId, ElementWaveform> = BTreeMap::new();
     for comp in &circuit.components {
@@ -639,17 +647,33 @@ pub fn solve_transient_mna(
         }
         elem_map.entry(ElementId::Footprint(comp.footprint_id)).or_default();
     }
+    for br in &circuit.copper_branches {
+        if br.is_virtual {
+            continue;
+        }
+        for m in &br.members {
+            elem_map.entry(m.element_id).or_default();
+        }
+    }
 
-    // Track RMS power accumulator per component across the electrical transient window.
+    // Track RMS power accumulator per component and per copper element (plus peak |I|).
     let mut comp_p_accum: Vec<(f64, f64)> = vec![(0.0, 0.0); circuit.components.len()];
+    let mut branch_peak_i: HashMap<ElementId, f64> = HashMap::new();
+    let mut branch_p_accum: HashMap<ElementId, (f64, f64)> = HashMap::new();
 
-    let record_sample = |t_s: f64,
-                         xv: &[f64],
-                         sts: &[CompState],
-                         pins_map: &mut BTreeMap<(u32, String), PinWaveform>,
-                         elem_map: &mut BTreeMap<ElementId, ElementWaveform>,
-                         comp_p_accum: &mut [(f64, f64)],
-                         dt_w: f64| {
+    // Scratch per-sample aggregator so split segments at T-junctions push exactly one sample per t.
+    let mut step_cu_sample: HashMap<ElementId, (f64, f64, f64)> = HashMap::new();
+
+    let mut record_sample = |t_s: f64,
+                             xv: &[f64],
+                             sts: &[CompState],
+                             bsts: &[CopperBranchState],
+                             pins_map: &mut BTreeMap<(u32, String), PinWaveform>,
+                             elem_map: &mut BTreeMap<ElementId, ElementWaveform>,
+                             comp_p_accum: &mut [(f64, f64)],
+                             branch_peak_i: &mut HashMap<ElementId, f64>,
+                             branch_p_accum: &mut HashMap<ElementId, (f64, f64)>,
+                             dt_w: f64| {
         let nv = |n: usize| -> f64 { if n == 0 { 0.0 } else { xv[n - 1] } };
         for (ci, comp) in circuit.components.iter().enumerate() {
             let st = &sts[ci];
@@ -675,16 +699,70 @@ pub fn solve_transient_mna(
                 comp_p_accum[ci].1 += dt_w;
             }
         }
+
+        // Record exact KCL transient I(t), V(t), P(t) onto every non-virtual PCB trace/arc/via.
+        step_cu_sample.clear();
+        for (bi, br) in circuit.copper_branches.iter().enumerate() {
+            if br.is_virtual || br.members.is_empty() {
+                continue;
+            }
+            let va = nv(br.node_a);
+            let vb = nv(br.node_b);
+            let i_br = bsts[bi].i_br;
+            for m in &br.members {
+                let i_elem = m.sign * i_br;
+                let v_elem = va + m.v_frac_mid * (vb - va);
+                let p_elem = i_elem * i_elem * m.r_ohm;
+                let entry = step_cu_sample
+                    .entry(m.element_id)
+                    .or_insert((v_elem, i_elem, p_elem));
+                if i_elem.abs() > entry.1.abs() {
+                    entry.0 = v_elem;
+                    entry.1 = i_elem;
+                }
+                if p_elem > entry.2 {
+                    entry.2 = p_elem;
+                }
+            }
+        }
+        for (&eid, &(v_elem, i_elem, p_elem)) in &step_cu_sample {
+            if let Some(ew) = elem_map.get_mut(&eid) {
+                ew.voltage_v.push((t_s, v_elem));
+                ew.current_a.push((t_s, i_elem));
+                ew.power_w.push((t_s, p_elem));
+            }
+            let pk = branch_peak_i.entry(eid).or_insert(0.0);
+            if i_elem.abs() > *pk {
+                *pk = i_elem.abs();
+            }
+            if dt_w > 0.0 && p_elem.is_finite() {
+                let acc = branch_p_accum.entry(eid).or_insert((0.0, 0.0));
+                acc.0 += p_elem * dt_w;
+                acc.1 += dt_w;
+            }
+        }
     };
 
     // Initial state: DC operating point if requested, otherwise zero-state startup.
     if config.start_from_dc_op
-        && let Some((x0, st0)) = solve_step_nr(Method::Dc, 0.0, 1.0, &x, &states)
+        && let Some((x0, st0, b0)) = solve_step_nr(Method::Dc, 0.0, 1.0, &x, &states, &br_states)
     {
         x = x0;
         states = st0;
+        br_states = b0;
     }
-    record_sample(0.0, &x, &states, &mut pins_map, &mut elem_map, &mut comp_p_accum, 0.0);
+    record_sample(
+        0.0,
+        &x,
+        &states,
+        &br_states,
+        &mut pins_map,
+        &mut elem_map,
+        &mut comp_p_accum,
+        &mut branch_peak_i,
+        &mut branch_p_accum,
+        0.0,
+    );
 
     // Phase A: High-resolution adaptive integration across the electrical transient window `t_elec`.
     let mut t_s = 0.0f64;
@@ -721,8 +799,7 @@ pub fn solve_transient_mna(
             Method::Trapezoidal
         };
 
-        // Predict solution for LTE estimate only when using Trapezoidal after at least 1 step.
-        let mut accepted = solve_step_nr(method, t_next, step_dt, &x, &states);
+        let mut accepted = solve_step_nr(method, t_next, step_dt, &x, &states, &br_states);
         if accepted.is_none() {
             // Retry with halved timestep and Backward Euler for robustness.
             dt = (step_dt * 0.5).max(min_dt);
@@ -735,7 +812,7 @@ pub fn solve_transient_mna(
             continue;
         }
 
-        let (x_next, st_next) = accepted.take().unwrap();
+        let (x_next, st_next, br_next) = accepted.take().unwrap();
 
         // Simple LTE proxy via node voltage delta relative to previous step slope.
         let max_v_scale = x_next
@@ -755,7 +832,7 @@ pub fn solve_transient_mna(
         let rel_change = max_dv / (config.lte_abs_tol + config.lte_rel_tol * max_v_scale * 20.0);
 
         if in_ramp {
-            dt = (rise_s / 6.0).clamp(min_dt, max_dt_elec);
+            dt = (rise_s / 8.0).clamp(min_dt, max_dt_elec);
         } else if rel_change > 3.5 && step_dt > min_dt * 2.0 && steps > 4 {
             dt = (step_dt * 0.5).max(min_dt);
             continue;
@@ -768,6 +845,7 @@ pub fn solve_transient_mna(
         t_s = t_next;
         x = x_next;
         states = st_next;
+        br_states = br_next;
         steps += 1;
         be_countdown = be_countdown.saturating_sub(1);
 
@@ -775,9 +853,12 @@ pub fn solve_transient_mna(
             t_s,
             &x,
             &states,
+            &br_states,
             &mut pins_map,
             &mut elem_map,
             &mut comp_p_accum,
+            &mut branch_peak_i,
+            &mut branch_p_accum,
             step_dt,
         );
     }
@@ -790,20 +871,24 @@ pub fn solve_transient_mna(
         for k in 1..=tail_steps {
             cancel.check()?;
             let t_next = (t_elec + dt_tail * k as f64).min(total_dur);
-            if let Some((x_next, st_next)) =
-                solve_step_nr(Method::BackwardEuler, t_next, dt_tail, &x, &states)
+            if let Some((x_next, st_next, br_next)) =
+                solve_step_nr(Method::BackwardEuler, t_next, dt_tail, &x, &states, &br_states)
             {
                 t_s = t_next;
                 x = x_next;
                 states = st_next;
+                br_states = br_next;
                 steps += 1;
                 record_sample(
                     t_s,
                     &x,
                     &states,
+                    &br_states,
                     &mut pins_map,
                     &mut elem_map,
                     &mut comp_p_accum,
+                    &mut branch_peak_i,
+                    &mut branch_p_accum,
                     dt_tail,
                 );
             } else {
@@ -812,23 +897,28 @@ pub fn solve_transient_mna(
         }
     }
 
-    // Downsample recorded curves if they exceeded MAX_RECORDED_POINTS so UI plotting stays crisp.
-    for pw in pins_map.values_mut() {
+    // Parallel LTTB downsampling across pins and copper elements via Rayon.
+    let mut pins_vec: Vec<_> = pins_map.into_iter().collect();
+    pins_vec.par_iter_mut().for_each(|(_, pw)| {
         if pw.voltage_v.len() > MAX_RECORDED_POINTS {
             pw.voltage_v = pcb_core::downsample_lttb(&pw.voltage_v, MAX_RECORDED_POINTS);
             pw.current_a = pcb_core::downsample_lttb(&pw.current_a, MAX_RECORDED_POINTS);
             pw.power_w = pcb_core::downsample_lttb(&pw.power_w, MAX_RECORDED_POINTS);
         }
-    }
-    for ew in elem_map.values_mut() {
+    });
+    let pins_map: BTreeMap<(u32, String), PinWaveform> = pins_vec.into_iter().collect();
+
+    let mut elem_vec: Vec<_> = elem_map.into_iter().collect();
+    elem_vec.par_iter_mut().for_each(|(_, ew)| {
         if ew.voltage_v.len() > MAX_RECORDED_POINTS {
             ew.voltage_v = pcb_core::downsample_lttb(&ew.voltage_v, MAX_RECORDED_POINTS);
             ew.current_a = pcb_core::downsample_lttb(&ew.current_a, MAX_RECORDED_POINTS);
             ew.power_w = pcb_core::downsample_lttb(&ew.power_w, MAX_RECORDED_POINTS);
         }
-    }
+    });
+    let elem_map: BTreeMap<ElementId, ElementWaveform> = elem_vec.into_iter().collect();
 
-    // Compute settled per-pad currents and RMS component power dissipation for PCB coupling.
+    // Compute settled per-pad currents/voltages, branch metrics, and RMS component power losses.
     let nv = |n: usize| -> f64 { if n == 0 { 0.0 } else { x[n - 1] } };
     let mut pad_currents_a = HashMap::new();
     let mut component_power_w = HashMap::new();
@@ -848,6 +938,39 @@ pub fn solve_transient_mna(
         component_power_w.insert(comp.footprint_id, p_avg.max(0.0) as f32);
     }
 
+    let mut pad_voltages_v = HashMap::with_capacity(circuit.pad_to_node.len());
+    for (&pid, &node) in &circuit.pad_to_node {
+        pad_voltages_v.insert(pid, nv(node) as f32);
+    }
+
+    let mut branch_settled_current_a = HashMap::new();
+    let mut branch_settled_voltage_v = HashMap::new();
+    for (bi, br) in circuit.copper_branches.iter().enumerate() {
+        if br.is_virtual || br.members.is_empty() {
+            continue;
+        }
+        let va = nv(br.node_a);
+        let vb = nv(br.node_b);
+        let i_br = br_states[bi].i_br;
+        for m in &br.members {
+            let i_elem = m.sign * i_br;
+            let v_elem = va + m.v_frac_mid * (vb - va);
+            let prev_i = branch_settled_current_a.get(&m.element_id).copied().unwrap_or(0.0f32);
+            if !branch_settled_current_a.contains_key(&m.element_id) || i_elem.abs() as f32 > prev_i.abs() {
+                branch_settled_current_a.insert(m.element_id, i_elem as f32);
+                branch_settled_voltage_v.insert(m.element_id, v_elem as f32);
+            }
+        }
+    }
+    let branch_peak_current_a: HashMap<ElementId, f32> = branch_peak_i
+        .into_iter()
+        .map(|(k, v)| (k, v as f32))
+        .collect();
+    let branch_rms_power_w: HashMap<ElementId, f32> = branch_p_accum
+        .into_iter()
+        .map(|(k, (ps, ts))| (k, if ts > 0.0 { (ps / ts).max(0.0) as f32 } else { 0.0 }))
+        .collect();
+
     let mut net_voltages_v = HashMap::new();
     for (&net_id, &node) in &circuit.net_to_node {
         net_voltages_v.insert(net_id, nv(node) as f32);
@@ -861,6 +984,11 @@ pub fn solve_transient_mna(
             circuit_summary: circuit.summary,
         },
         pad_currents_a,
+        pad_voltages_v,
+        branch_settled_current_a,
+        branch_peak_current_a,
+        branch_settled_voltage_v,
+        branch_rms_power_w,
         component_power_w,
         net_voltages_v,
         steps_executed: steps,

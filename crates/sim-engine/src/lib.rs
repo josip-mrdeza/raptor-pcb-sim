@@ -5,6 +5,7 @@
 //! - Coupled 2.5D/3D Layered Transient Thermal Solver (optional 2-way electro-thermal coupling)
 
 pub mod backend;
+pub mod copper_graph;
 #[cfg(feature = "cuda")]
 pub mod cuda_stub;
 mod gpu_raster;
@@ -14,11 +15,13 @@ pub mod mna;
 pub mod mna_extract;
 pub mod probe_eval;
 pub mod registry;
+pub mod sparse_lu;
 pub mod thermal;
 
 pub use backend::{
     BackendKind, ComputeCapabilities, ComputeContext, VramBudget, WgpuComputeContext,
 };
+pub use copper_graph::{CopperBranch, CopperMember, CopperNetwork, build_copper_network};
 pub use grid::{BoundaryNodeLists, SimGrid, TraceGeometry, ViaLink};
 pub use ir_drop::{HotpathReport, IrDropConfig, IrDropResult, solve_ir_drop};
 pub use mna::{MnaConfig, MnaResult, solve_transient_mna};

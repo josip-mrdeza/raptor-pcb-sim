@@ -1,5 +1,6 @@
 use crate::model::{NetClassHint, Pad, PadKind, PcbProject, guess_rail_voltage};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 fn default_true() -> bool {
     true
@@ -323,6 +324,178 @@ impl BoundaryConditions {
                 .map(|p| p.id)
         };
 
+        // Group passively connected Power nets (Fuse, low-Ohm R/Kelvin shunt <= 10 Ohm,
+        // or Power-to-Power Inductor/Ferrite) so downstream rails don't receive redundant
+        // stiff ideal VoltageSources that bypass upstream passive stages.
+        let power_net_ids: HashSet<u32> = project
+            .nets
+            .iter()
+            .filter(|n| n.hint == NetClassHint::Power)
+            .map(|n| n.id)
+            .collect();
+        let mut uf_parent: HashMap<u32, u32> = power_net_ids.iter().map(|&id| (id, id)).collect();
+        let uf_find = |mut x: u32, parent: &mut HashMap<u32, u32>| -> u32 {
+            let mut root = x;
+            while let Some(&p) = parent.get(&root) {
+                if p == root {
+                    break;
+                }
+                root = p;
+            }
+            while let Some(&p) = parent.get(&x) {
+                if p == root {
+                    break;
+                }
+                parent.insert(x, root);
+                x = p;
+            }
+            root
+        };
+        let mut uf_union = |a: u32, b: u32| {
+            let ra = uf_find(a, &mut uf_parent);
+            let rb = uf_find(b, &mut uf_parent);
+            if ra != rb {
+                uf_parent.insert(rb, ra);
+            }
+        };
+
+        for fp in &project.footprints {
+            if fp.dnp {
+                continue;
+            }
+            let pfx: String = fp
+                .reference
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let sym = fp.symbol_lib_id.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_fuse = pfx == "F" || sym.contains(":fuse") || sym.contains("polyfuse");
+            let is_ind_fb = pfx == "L"
+                || pfx == "FB"
+                || sym == "device:l"
+                || sym.starts_with("device:l_")
+                || sym.contains("ferrite");
+            let is_low_r = (pfx == "R" || sym == "device:r" || sym.starts_with("device:r_"))
+                && parse_low_ohm_value(&fp.value)
+                    .or_else(|| {
+                        fp.properties
+                            .get("R")
+                            .or_else(|| fp.properties.get("Resistance"))
+                            .and_then(|s| parse_low_ohm_value(s))
+                    })
+                    .is_some_and(|r| r <= 10.0);
+            if !(is_fuse || is_ind_fb || is_low_r) {
+                continue;
+            }
+            let lpins = fp.logical_pins(&project.pads);
+            let pair = if lpins.len() == 4 && is_low_r {
+                // 4-terminal Kelvin shunt: main current path spans pin 1 <-> pin 4.
+                Some((lpins[0].net_id, lpins[3].net_id))
+            } else if lpins.len() >= 2 {
+                Some((lpins[0].net_id, lpins[1].net_id))
+            } else {
+                None
+            };
+            if let Some((na, nb)) = pair
+                && na != nb
+                && power_net_ids.contains(&na)
+                && power_net_ids.contains(&nb)
+            {
+                uf_union(na, nb);
+            }
+        }
+
+        // Elect one primary feed net per passively connected power cluster.
+        let mut clusters: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &nid in &power_net_ids {
+            let root = uf_find(nid, &mut uf_parent);
+            clusters.entry(root).or_default().push(nid);
+        }
+        let mut primary_power_nets: HashSet<u32> = HashSet::new();
+        for members in clusters.values() {
+            if members.len() == 1 {
+                primary_power_nets.insert(members[0]);
+                continue;
+            }
+            let best = members.iter().copied().max_by_key(|&nid| {
+                let nname = project.net_name(nid).to_ascii_uppercase();
+                let base = nname.rsplit('/').next().unwrap_or(&nname);
+                let net_pads: Vec<&Pad> = project.pads.iter().filter(|p| p.net_id == nid).collect();
+                let has_pwr_in_conn = net_pads
+                    .iter()
+                    .any(|p| pad_is_routed(project, p) && is_power_input_connector(p.footprint_id));
+                let has_non_out_conn = net_pads.iter().any(|p| {
+                    pad_is_routed(project, p)
+                        && is_conn_pad(p.footprint_id)
+                        && !is_output_connector(p.footprint_id)
+                });
+                let has_ind_or_reg = net_pads.iter().any(|p| {
+                    project
+                        .footprints
+                        .iter()
+                        .find(|f| f.id == p.footprint_id)
+                        .is_some_and(|f| {
+                            let r = f.reference.to_ascii_uppercase();
+                            r.starts_with('L') || r.starts_with('U')
+                        })
+                });
+                let is_downstream_name = base.contains("SENSED")
+                    || base.contains("FUSED")
+                    || base.contains("FILT")
+                    || base.contains("POST");
+                let is_primary_name = base.contains("OUT") || base.contains("PROT") || base.contains("VIN");
+                let max_area_key = net_pads
+                    .iter()
+                    .filter(|p| pad_is_routed(project, p))
+                    .map(|p| (pad_area_mm2(p) * 100.0) as i64)
+                    .max()
+                    .unwrap_or(0);
+                (
+                    has_pwr_in_conn as u8,
+                    has_non_out_conn as u8,
+                    (!is_downstream_name) as u8,
+                    has_ind_or_reg as u8,
+                    is_primary_name as u8,
+                    max_area_key,
+                    std::cmp::Reverse(nid),
+                )
+            });
+            if let Some(pid) = best {
+                primary_power_nets.insert(pid);
+            }
+        }
+
+        let infer_default_source_r_ohm = |net_id: u32, net_name: &str| -> f32 {
+            let up = net_name.trim().to_ascii_uppercase();
+            let base = up.rsplit('/').next().unwrap_or(&up);
+            if base.contains("3V3")
+                || base.contains("3.3V")
+                || base.contains("1V8")
+                || base.contains("5V")
+                || base.contains("DRV")
+                || base.contains("REF")
+                || base.contains("BIAS")
+            {
+                return 0.10;
+            }
+            let has_power_zone = project
+                .zones
+                .iter()
+                .any(|z| !z.is_keepout && z.net_id == net_id && !z.filled_polygons.is_empty());
+            let max_trace_w = project
+                .segments
+                .iter()
+                .filter(|s| s.net_id == net_id)
+                .map(|s| s.width_mm)
+                .fold(0.0f32, f32::max);
+            if !has_power_zone && max_trace_w < 0.8 {
+                0.10
+            } else {
+                0.05
+            }
+        };
+
         for net in &project.nets {
             match net.hint {
                 NetClassHint::Ground => {
@@ -481,16 +654,18 @@ impl BoundaryConditions {
                         (src, far)
                     };
 
-                    voltage_sources.push(VoltageSource {
-                        name: format!("{} Rail", net.name),
-                        net_id: net.id,
-                        footprint_id: source_pad.map(|p| p.footprint_id),
-                        pad_id: source_pad.map(|p| p.id),
-                        voltage_v: guessed_v,
-                        series_resistance_ohm: 0.0,
-                        waveform: LoadWaveform::Constant,
-                        enabled: true,
-                    });
+                    if primary_power_nets.contains(&net.id) {
+                        voltage_sources.push(VoltageSource {
+                            name: format!("{} Rail", net.name),
+                            net_id: net.id,
+                            footprint_id: source_pad.map(|p| p.footprint_id),
+                            pad_id: source_pad.map(|p| p.id),
+                            voltage_v: guessed_v,
+                            series_resistance_ohm: infer_default_source_r_ohm(net.id, &net.name),
+                            waveform: LoadWaveform::Constant,
+                            enabled: true,
+                        });
+                    }
 
                     if let Some(ld_pad) = load_pad {
                         let return_pad_id = find_return_gnd_pad(ld_pad.footprint_id, ld_pad.id);
@@ -603,6 +778,77 @@ fn point_to_segment_dist2(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let dx = p[0] - qx;
     let dy = p[1] - qy;
     dx * dx + dy * dy
+}
+
+fn parse_low_ohm_value(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace('Ω', "R").replace(',', ".");
+    for tok in cleaned.split(['_', '/', ' ', '@', '(', ')', ';']) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let tu = t.to_ascii_uppercase();
+        if tu.ends_with('%') || tu.ends_with('W') || tu.ends_with('V') || tu.ends_with('A') {
+            continue;
+        }
+        let chars: Vec<char> = t.chars().collect();
+        if chars.is_empty() || !chars[0].is_ascii_digit() {
+            continue;
+        }
+        let mut i = 0usize;
+        let mut num = String::new();
+        let mut seen_dot = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                num.push(c);
+                i += 1;
+            } else if c == '.' && !seen_dot {
+                seen_dot = true;
+                num.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let Ok(base) = num.parse::<f64>() else {
+            continue;
+        };
+        if i >= chars.len() {
+            return Some(base);
+        }
+        let c1 = chars[i];
+        let rest: String = chars[i + 1..].iter().collect();
+        let frac: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let tail = &rest[frac.len()..];
+        if (c1 == 'R' || c1 == 'r') && (tail.is_empty() || tail.eq_ignore_ascii_case("ohm")) {
+            if !seen_dot && !frac.is_empty() {
+                if let Ok(v) = format!("{num}.{frac}").parse::<f64>() {
+                    return Some(v);
+                }
+            } else if frac.is_empty() {
+                return Some(base);
+            }
+        } else if c1 == 'm'
+            && (tail.is_empty()
+                || tail.eq_ignore_ascii_case("R")
+                || tail.eq_ignore_ascii_case("ohm"))
+        {
+            if !seen_dot && !frac.is_empty() {
+                if let Ok(v) = format!("{num}.{frac}").parse::<f64>() {
+                    return Some(v * 1e-3);
+                }
+            } else if frac.is_empty() {
+                return Some(base * 1e-3);
+            }
+        } else if (c1 == 'k' || c1 == 'K' || c1 == 'M')
+            && (tail.is_empty() || tail.eq_ignore_ascii_case("R") || tail.eq_ignore_ascii_case("ohm"))
+        {
+            // Clearly > 10 Ω
+            return None;
+        }
+    }
+    None
 }
 
 fn point_in_poly(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {

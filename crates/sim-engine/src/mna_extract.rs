@@ -1,8 +1,9 @@
 //! Extracts a deduplicated RLC + semiconductor + source circuit netlist from a KiCad `PcbProject`,
 //! including an engineering SI value parser supporting RKM notation, tolerances, and voltage ratings.
 
+use crate::copper_graph::{CopperBranch, build_copper_network};
 use pcb_core::{Footprint, LoadWaveform, NetClassHint, PcbProject};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiUnitKind {
@@ -295,6 +296,10 @@ pub struct ExtractedCircuit {
     pub num_nodes: usize,
     pub net_to_node: HashMap<u32, usize>,
     pub node_to_net: Vec<u32>,
+    /// Physical pad ID -> global MNA node index (0 = GND anchor).
+    pub pad_to_node: HashMap<u32, usize>,
+    /// Series-reduced physical copper RL branches (traces, arcs, vias, zone spread, virtual ties).
+    pub copper_branches: Vec<CopperBranch>,
     pub components: Vec<ExtractedComponent>,
     pub v_sources: Vec<ExtractedVSource>,
     pub c_loads: Vec<ExtractedCurrentLoad>,
@@ -325,38 +330,129 @@ fn lookup_prop_si(fp: &Footprint, keys: &[&str], kind: SiUnitKind) -> Option<f64
     None
 }
 
-/// Returns a concise human-readable electrical model badge for the Inspector UI.
+/// Returns a concise human-readable electrical model badge for the Inspector UI (O(1) per footprint).
 pub fn describe_footprint_electrical_model(project: &PcbProject, fp: &Footprint) -> Option<String> {
-    let circuit = extract_circuit_from_project(project);
-    let comp = circuit.components.iter().find(|c| c.footprint_id == fp.id)?;
-    Some(match &comp.kind {
-        ExtractedKind::Resistor { r_ohm } => format!("Resistor ({})", fmt_si(*r_ohm, "Ω")),
-        ExtractedKind::Capacitor { c_f, esr_ohm } => {
-            format!("Capacitor ({}, ESR {})", fmt_si(*c_f, "F"), fmt_si(*esr_ohm, "Ω"))
+    if fp.dnp {
+        return None;
+    }
+    let lpins = fp.logical_pins(&project.pads);
+    if lpins.len() < 2 {
+        return None;
+    }
+    let sym = fp.symbol_lib_id.as_deref().unwrap_or("").to_ascii_lowercase();
+    let lib = fp.library_id.to_ascii_lowercase();
+    let val = fp.value.as_str();
+    let val_low = val.to_ascii_lowercase();
+    let pfx = ref_prefix(&fp.reference);
+
+    if pfx == "Q" || sym.contains("transistor_fet") || sym.contains("nmos") || sym.contains("pmos") {
+        let is_pmos = sym.contains("pmos")
+            || val_low.contains("pmos")
+            || val_low.contains("p-ch")
+            || val_low.contains("ao3401")
+            || val_low.contains("aon6411");
+        let rds_on = lookup_prop_si(fp, &["Rds_on", "Rdson", "Ron"], SiUnitKind::Ohms)
+            .unwrap_or(0.020)
+            .clamp(1e-3, 100.0);
+        let force_state = fp
+            .properties
+            .get("Sim.State")
+            .or_else(|| fp.properties.get("sim.state"))
+            .and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
+                "ON" | "CLOSED" | "1" => Some(true),
+                "OFF" | "OPEN" | "0" => Some(false),
+                _ => None,
+            });
+        let kind = if is_pmos { "PMOS" } else { "NMOS" };
+        let st = match force_state {
+            Some(true) => " [forced ON]",
+            Some(false) => " [forced OFF]",
+            None => " [gate-ctrl + body diode]",
+        };
+        return Some(format!("{kind} (Rds(on) {}{st})", fmt_si(rds_on, "Ω")));
+    }
+    if pfx == "F" || sym.contains(":fuse") || sym.contains("polyfuse") {
+        let r_ohm = lookup_prop_si(fp, &["R", "DCR", "ESR"], SiUnitKind::Ohms)
+            .unwrap_or(0.015)
+            .clamp(1e-3, 5.0);
+        return Some(format!("Fuse (R {})", fmt_si(r_ohm, "Ω")));
+    }
+    if pfx == "R"
+        || pfx == "TH"
+        || sym == "device:r"
+        || sym.starts_with("device:r_")
+        || sym.contains("thermistor")
+    {
+        let r_raw = lookup_prop_si(fp, &["R", "Resistance"], SiUnitKind::Ohms)
+            .or_else(|| parse_si_value(val, SiUnitKind::Ohms))
+            .unwrap_or(10_000.0);
+        let r_ohm = if r_raw < 1e-4 { 1e-3 } else { r_raw.clamp(1e-3, 1e9) };
+        if lpins.len() == 4
+            && (lib.contains("shunt")
+                || lib.contains("kelvin")
+                || lib.contains("lvk")
+                || val_low.contains("shunt")
+                || r_ohm <= 1.0)
+        {
+            return Some(format!("4-Term Kelvin Shunt ({})", fmt_si(r_ohm, "Ω")));
         }
-        ExtractedKind::Inductor { l_h, dcr_ohm } => {
-            format!("Inductor ({}, DCR {})", fmt_si(*l_h, "H"), fmt_si(*dcr_ohm, "Ω"))
+        return Some(format!("Resistor ({})", fmt_si(r_ohm, "Ω")));
+    }
+    if pfx == "C" || sym == "device:c" || sym.starts_with("device:c_") || sym.contains(":cp") {
+        let c_raw = lookup_prop_si(fp, &["C", "Capacitance"], SiUnitKind::Farads)
+            .or_else(|| parse_si_value(val, SiUnitKind::Farads))?;
+        let c_f = c_raw.clamp(1e-12, 1.0);
+        let is_bulk = sym.contains("polarized")
+            || sym.contains("cp")
+            || lib.contains("elec")
+            || lib.contains("tant")
+            || c_f > 10e-6;
+        let esr_ohm = lookup_prop_si(fp, &["ESR", "R_esr"], SiUnitKind::Ohms)
+            .unwrap_or(if is_bulk { 0.080 } else { 0.020 })
+            .clamp(1e-3, 20.0);
+        return Some(format!("Capacitor ({}, ESR {})", fmt_si(c_f, "F"), fmt_si(esr_ohm, "Ω")));
+    }
+    if pfx == "L" || pfx == "FB" || sym == "device:l" || sym.starts_with("device:l_") || sym.contains("ferrite") {
+        let is_fb = pfx == "FB" || sym.contains("ferrite") || lib.contains("ferrite");
+        let l_h = if is_fb {
+            lookup_prop_si(fp, &["L", "Inductance"], SiUnitKind::Henries).unwrap_or(1.0e-6)
+        } else {
+            lookup_prop_si(fp, &["L", "Inductance"], SiUnitKind::Henries)
+                .or_else(|| parse_si_value(val, SiUnitKind::Henries))
+                .unwrap_or(10.0e-6)
         }
-        ExtractedKind::Fuse { r_ohm } => format!("Fuse (R {})", fmt_si(*r_ohm, "Ω")),
-        ExtractedKind::Diode { v_br, bidirectional, .. } => {
-            if *bidirectional {
-                format!("Bidirectional TVS (Vbr {:.1} V)", v_br.unwrap_or(33.0))
-            } else if let Some(vb) = v_br {
-                format!("Zener / TVS (Vbr {vb:.1} V)")
-            } else {
-                "Diode (Shockley + body model)".to_string()
-            }
-        }
-        ExtractedKind::Mosfet { is_pmos, rds_on, force_state, .. } => {
-            let kind = if *is_pmos { "PMOS" } else { "NMOS" };
-            let st = match force_state {
-                Some(true) => " [forced ON]",
-                Some(false) => " [forced OFF]",
-                None => " [gate-ctrl + body diode]",
-            };
-            format!("{kind} (Rds(on) {}{st})", fmt_si(*rds_on, "Ω"))
-        }
-    })
+        .clamp(1e-9, 1.0);
+        let default_dcr = if is_fb { 0.100 } else if l_h <= 47e-6 { 0.020 } else { 0.050 };
+        let dcr_ohm = lookup_prop_si(fp, &["DCR", "R_dcr", "R"], SiUnitKind::Ohms)
+            .unwrap_or(default_dcr)
+            .clamp(1e-3, 50.0);
+        return Some(format!("Inductor ({}, DCR {})", fmt_si(l_h, "H"), fmt_si(dcr_ohm, "Ω")));
+    }
+    if pfx == "D" || sym.contains(":d_") || sym == "device:d" || sym.contains(":led") || sym.contains("diode") {
+        let is_tvs = val_low.contains("smbj")
+            || val_low.contains("smaj")
+            || val_low.contains("smcj")
+            || val_low.contains("p6ke")
+            || val_low.contains("tvs")
+            || sym.contains("tvs");
+        let is_zener = is_tvs || sym.contains("zener") || val_low.contains("bzx") || val_low.contains("zener");
+        let bidirectional = is_tvs && (val_low.contains("ca") || sym.contains("bidirectional"));
+        let v_br = if is_zener {
+            lookup_prop_si(fp, &["Vbr", "Vz"], SiUnitKind::Volts)
+                .or_else(|| parse_si_value(val, SiUnitKind::Volts))
+                .map(|v| v.clamp(2.0, 200.0))
+        } else {
+            None
+        };
+        return Some(if bidirectional {
+            format!("Bidirectional TVS (Vbr {:.1} V)", v_br.unwrap_or(33.0))
+        } else if let Some(vb) = v_br {
+            format!("Zener / TVS (Vbr {vb:.1} V)")
+        } else {
+            "Diode (Shockley + body model)".to_string()
+        });
+    }
+    None
 }
 
 pub fn fmt_si(v: f64, unit: &str) -> String {
@@ -380,33 +476,46 @@ pub fn fmt_si(v: f64, unit: &str) -> String {
     }
 }
 
-/// Extracts an `ExtractedCircuit` from `project` with duplicate-pad deduplication per logical pin.
+/// Extracts an `ExtractedCircuit` with physical distributed copper RL branches
+/// (traces, arcs, vias, copper pours) and duplicate-pad deduplication per logical pin.
 pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
     let mut warnings = Vec::new();
-    let mut net_to_node: HashMap<u32, usize> = HashMap::new();
-    let mut node_to_net: Vec<u32> = vec![0]; // index 0 = GND
-
-    let mut ground_nets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut ground_nets: HashSet<u32> = HashSet::new();
     for net in &project.nets {
         if net.hint == NetClassHint::Ground {
             ground_nets.insert(net.id);
-            net_to_node.insert(net.id, 0);
         }
     }
-    // Also honor any explicit 0V enabled voltage source as ground reference if no Ground net was tagged.
+    // Honor explicit 0V enabled voltage source as ground reference if no Ground net was tagged.
     if ground_nets.is_empty() {
         for vs in &project.boundary_conditions.voltage_sources {
             if vs.enabled && vs.voltage_v.abs() < 1e-4 && vs.net_id != 0 {
                 ground_nets.insert(vs.net_id);
-                net_to_node.insert(vs.net_id, 0);
             }
         }
     }
 
-    let alloc_node = |net_id: u32,
-                      ground_nets: &std::collections::HashSet<u32>,
-                      net_to_node: &mut HashMap<u32, usize>,
-                      node_to_net: &mut Vec<u32>|
+    let mut gnd_anchor_pads: HashSet<u32> = HashSet::new();
+    for vs in &project.boundary_conditions.voltage_sources {
+        if vs.enabled
+            && vs.voltage_v.abs() < 1e-4
+            && ground_nets.contains(&vs.net_id)
+            && let Some(pid) = vs.pad_id
+        {
+            gnd_anchor_pads.insert(pid);
+        }
+    }
+
+    let copper_net = build_copper_network(project, &ground_nets, &gnd_anchor_pads);
+    let mut node_to_net: Vec<u32> = copper_net.node_to_net;
+    let mut net_to_node: HashMap<u32, usize> = copper_net.net_primary_node;
+    let pad_to_node: HashMap<u32, usize> = copper_net.pad_to_node;
+    let mut copper_branches: Vec<CopperBranch> = copper_net.branches;
+
+    let alloc_net_primary = |net_id: u32,
+                             ground_nets: &HashSet<u32>,
+                             net_to_node: &mut HashMap<u32, usize>,
+                             node_to_net: &mut Vec<u32>|
      -> usize {
         if net_id == 0 || ground_nets.contains(&net_id) {
             return 0;
@@ -434,16 +543,39 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
             .into_iter()
             .map(|lp| {
                 let node = if lp.net_id != 0 {
-                    if ground_nets.contains(&lp.net_id) {
-                        0
-                    } else if let Some(&n) = net_to_node.get(&lp.net_id) {
-                        n
-                    } else {
-                        let n = node_to_net.len();
-                        node_to_net.push(lp.net_id);
-                        net_to_node.insert(lp.net_id, n);
-                        n
+                    let primary = lp
+                        .pad_ids
+                        .iter()
+                        .find_map(|pid| pad_to_node.get(pid).copied())
+                        .unwrap_or_else(|| {
+                            if ground_nets.contains(&lp.net_id) {
+                                0
+                            } else if let Some(&n) = net_to_node.get(&lp.net_id) {
+                                n
+                            } else {
+                                let n = node_to_net.len();
+                                node_to_net.push(lp.net_id);
+                                net_to_node.insert(lp.net_id, n);
+                                n
+                            }
+                        });
+                    // Tie duplicate physical pads of the same logical pin together internally (0.5 mΩ).
+                    for &pid in &lp.pad_ids {
+                        if let Some(&pnode) = pad_to_node.get(&pid)
+                            && pnode != primary
+                        {
+                            copper_branches.push(CopperBranch {
+                                net_id: lp.net_id,
+                                node_a: primary,
+                                node_b: pnode,
+                                r_ohm: 5e-4,
+                                l_h: 0.0,
+                                members: Vec::new(),
+                                is_virtual: true,
+                            });
+                        }
                     }
+                    primary
                 } else {
                     // Allocate isolated dummy node for unconnected pins so voltage isn't falsely grounded.
                     let n = node_to_net.len();
@@ -545,7 +677,7 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
             continue;
         }
 
-        // Resistor
+        // Resistor (including 4-terminal Kelvin current-sense shunts like LVK25: power path 1 <-> 4)
         if pfx == "R"
             || pfx == "TH"
             || sym == "device:r"
@@ -556,6 +688,49 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
                 .or_else(|| parse_si_value(val, SiUnitKind::Ohms))
                 .unwrap_or(10_000.0);
             let r_ohm = if r_raw < 1e-4 { 1e-3 } else { r_raw.clamp(1e-3, 1e9) };
+            let is_kelvin_shunt = comp_pins.len() == 4
+                && comp_pins[0].net_id != 0
+                && comp_pins[3].net_id != 0
+                && comp_pins[0].node != comp_pins[3].node
+                && (lib.contains("shunt")
+                    || lib.contains("kelvin")
+                    || lib.contains("lvk")
+                    || val_low.contains("shunt")
+                    || (r_ohm <= 1.0 && comp_pins[0].net_id != comp_pins[3].net_id));
+            if is_kelvin_shunt {
+                // Connect Kelvin sense pins 2 <-> 1 and 3 <-> 4 via virtual 1 mΩ taps.
+                if comp_pins[1].node != comp_pins[0].node {
+                    copper_branches.push(CopperBranch {
+                        net_id: comp_pins[0].net_id,
+                        node_a: comp_pins[0].node,
+                        node_b: comp_pins[1].node,
+                        r_ohm: 1e-3,
+                        l_h: 0.0,
+                        members: Vec::new(),
+                        is_virtual: true,
+                    });
+                }
+                if comp_pins[2].node != comp_pins[3].node {
+                    copper_branches.push(CopperBranch {
+                        net_id: comp_pins[3].net_id,
+                        node_a: comp_pins[3].node,
+                        node_b: comp_pins[2].node,
+                        r_ohm: 1e-3,
+                        l_h: 0.0,
+                        members: Vec::new(),
+                        is_virtual: true,
+                    });
+                }
+                n_r += 1;
+                components.push(ExtractedComponent {
+                    footprint_id: fp.id,
+                    reference: fp.reference.clone(),
+                    value: fp.value.clone(),
+                    kind: ExtractedKind::Resistor { r_ohm },
+                    pins: vec![comp_pins[0].clone(), comp_pins[3].clone()],
+                });
+                continue;
+            }
             n_r += 1;
             components.push(ExtractedComponent {
                 footprint_id: fp.id,
@@ -692,13 +867,22 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
         }
     }
 
-    // Extract enabled voltage sources (skip duplicate 0V ground anchor references).
+    // Extract enabled voltage sources anchored to their exact physical pad copper sub-node.
     let mut v_sources = Vec::new();
     for vs in &project.boundary_conditions.voltage_sources {
         if !vs.enabled || vs.net_id == 0 {
             continue;
         }
-        let node = alloc_node(vs.net_id, &ground_nets, &mut net_to_node, &mut node_to_net);
+        // Skip explicit 0 V ground anchor references (already assigned node 0 in copper_graph).
+        if vs.voltage_v.abs() < 1e-4 && ground_nets.contains(&vs.net_id) {
+            continue;
+        }
+        let node = vs
+            .pad_id
+            .and_then(|pid| pad_to_node.get(&pid).copied())
+            .unwrap_or_else(|| {
+                alloc_net_primary(vs.net_id, &ground_nets, &mut net_to_node, &mut node_to_net)
+            });
         if node == 0 {
             continue;
         }
@@ -714,17 +898,31 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
         });
     }
 
-    // Extract enabled current sources/loads.
+    // Extract enabled current sources/loads anchored to their exact physical pad copper sub-nodes.
     let mut c_loads = Vec::new();
     for ld in &project.boundary_conditions.current_loads {
         if !ld.enabled || ld.net_id == 0 || ld.current_a.abs() < 1e-9 {
             continue;
         }
-        let node_pos = alloc_node(ld.net_id, &ground_nets, &mut net_to_node, &mut node_to_net);
+        let node_pos = ld
+            .pad_id
+            .and_then(|pid| pad_to_node.get(&pid).copied())
+            .unwrap_or_else(|| {
+                alloc_net_primary(ld.net_id, &ground_nets, &mut net_to_node, &mut node_to_net)
+            });
         let node_ret = ld
             .return_pad_id
-            .and_then(|pid| project.pads.iter().find(|p| p.id == pid))
-            .map(|p| alloc_node(p.net_id, &ground_nets, &mut net_to_node, &mut node_to_net))
+            .and_then(|pid| {
+                pad_to_node.get(&pid).copied().or_else(|| {
+                    project
+                        .pads
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| {
+                            alloc_net_primary(p.net_id, &ground_nets, &mut net_to_node, &mut node_to_net)
+                        })
+                })
+            })
             .unwrap_or(0);
         if node_pos == node_ret {
             continue;
@@ -758,8 +956,9 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
     }
 
     let num_nodes = node_to_net.len().saturating_sub(1);
+    let cu_phys = copper_branches.iter().filter(|b| !b.is_virtual).count();
     let summary = format!(
-        "{n_r}R, {n_c}C, {n_l}L, {n_f}F, {n_d}D, {n_q}Q | {}V, {}I | {num_nodes} nodes",
+        "{n_r}R, {n_c}C, {n_l}L, {n_f}F, {n_d}D, {n_q}Q | {cu_phys} Cu | {}V, {}I | {num_nodes} nodes",
         v_sources.len(),
         c_loads.len()
     );
@@ -768,6 +967,8 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
         num_nodes,
         net_to_node,
         node_to_net,
+        pad_to_node,
+        copper_branches,
         components,
         v_sources,
         c_loads,
