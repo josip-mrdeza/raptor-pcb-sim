@@ -39,6 +39,11 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (time-sliced `<= 64` sweeps/submit) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
 - **Coupled Transient Thermal Solver (`thermal.wgsl` + `thermal.rs`):** Race-free ping-pong explicit finite-volume heat solver with anisotropic Cu/FR-4 conduction, thermal via links, convection + Stefan-Boltzmann radiation, automatic CFL-safe timestepping, optional 2-way electro-thermal `σ(T)` feedback, analytical steady-state cooling accuracy `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, streaming `SimFrameSnapshot` telemetry, and immediate cooperative cancellation.
 
+### `raptor-app` — Theme Engine & 3D PBR Viewport (`feat/raptor-app`)
+- Live Material Design 3 Dark theme engine (`apply_theme`) driven by editable hex tokens in `UiColorSchema` — updates surfaces, purple accents, borders, text, layer colors, and probe palettes immediately without restarting.
+- Custom offscreen Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with studio lighting, instanced component meshes, automatic Board Ghost Mode, `Rgba8Unorm` colormapped heatmap overlays, selection bounding highlights, and translucent 3D probe disks/spheres.
+- Right-handed Z-up `OrbitCamera` with `Top`/`Bottom`/`Iso`/`Front`/focus presets and NDC-exact ray casting for BVH picking.
+
 ## Workspace Layout
 
 | Crate | Responsibility |
