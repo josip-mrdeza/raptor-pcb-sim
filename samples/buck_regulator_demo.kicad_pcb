@@ -214,6 +214,7 @@
 
   ;; DELIBERATE NARROW BOTTLENECK TRACE on +5V (0.35mm width) -> creates strong IR drop & current crowding hotpath!
   (segment (start 37.8 20.0) (end 42.2 20.0) (width 0.35) (layer "F.Cu") (net 4))
+  (segment (start 42.2 20.0) (end 47.8 20.0) (width 0.35) (layer "F.Cu") (net 4))
   (segment (start 47.8 20.0) (end 51.0 20.0) (width 0.35) (layer "F.Cu") (net 4))
   (segment (start 51.0 20.0) (end 54.0 17.46) (width 1.6) (layer "F.Cu") (net 4))
   (segment (start 42.0 10.0) (end 42.2 20.0) (width 1.0) (layer "F.Cu") (net 4))
