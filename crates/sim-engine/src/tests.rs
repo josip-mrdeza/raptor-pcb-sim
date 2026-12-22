@@ -169,6 +169,7 @@ fn test_ir_drop_analytical_trace_resistance() {
         layer_fr4_thickness_m: vec![1.6e-3],
         via_links: Vec::new(),
         trace_cross_section_mm2: std::collections::HashMap::new(),
+        trace_geometries: Vec::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: vec![(0, 5.0), (nx as u32, 5.0)],
             current_injections: vec![
@@ -325,6 +326,7 @@ fn test_thermal_steady_state_analytical_cooling() {
         layer_fr4_thickness_m: vec![0.4e-3], // low thermal mass so it reaches steady state quickly
         via_links: Vec::new(),
         trace_cross_section_mm2: std::collections::HashMap::new(),
+        trace_geometries: Vec::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: Vec::new(),
             current_injections: Vec::new(),
@@ -860,4 +862,180 @@ fn test_sim_grid_geometry_fingerprint_and_remap_boundaries_parity() {
     assert_eq!(cached.boundaries.dirichlet_cells, fresh.boundaries.dirichlet_cells);
     assert_eq!(cached.boundaries.current_injections, fresh.boundaries.current_injections);
     assert_eq!(cached.boundaries.component_power_w, fresh.boundaries.component_power_w);
+}
+
+#[test]
+fn test_kcl_current_conservation_along_multisegment_trace() {
+    use pcb_core::*;
+
+    let mut project = PcbProject {
+        name: "kcl_trace_test".into(),
+        stackup: Stackup::default(),
+        outline: BoardOutline {
+            outer: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 30.0], [0.0, 30.0]],
+            ..Default::default()
+        },
+        nets: vec![Net {
+            id: 1,
+            name: "+5V".into(),
+            hint: NetClassHint::Power,
+        }],
+        pads: vec![
+            Pad {
+                id: 1,
+                footprint_id: 1,
+                number: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect,
+                pos_mm: [5.0, 5.0],
+                size_mm: [1.2, 1.2],
+                rotation_deg: 0.0,
+                drill_mm: None,
+                layers: vec!["F.Cu".into()],
+                net_id: 1,
+            },
+            Pad {
+                id: 2,
+                footprint_id: 2,
+                number: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect,
+                pos_mm: [13.0, 25.0],
+                size_mm: [1.2, 1.2],
+                rotation_deg: 0.0,
+                drill_mm: None,
+                layers: vec!["F.Cu".into()],
+                net_id: 1,
+            },
+        ],
+        segments: vec![
+            // Vertical narrow
+            TraceSegment {
+                id: 1,
+                uuid: String::new(),
+                start_mm: [5.0, 5.0],
+                end_mm: [5.0, 11.0],
+                width_mm: 0.25,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            },
+            // Vertical wider (width change along same trace)
+            TraceSegment {
+                id: 2,
+                uuid: String::new(),
+                start_mm: [5.0, 11.0],
+                end_mm: [5.0, 15.0],
+                width_mm: 0.60,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            },
+            // Horizontal
+            TraceSegment {
+                id: 3,
+                uuid: String::new(),
+                start_mm: [5.0, 15.0],
+                end_mm: [9.0, 15.0],
+                width_mm: 0.25,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            },
+            // 45-degree diagonal
+            TraceSegment {
+                id: 4,
+                uuid: String::new(),
+                start_mm: [9.0, 15.0],
+                end_mm: [13.0, 19.0],
+                width_mm: 0.25,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            },
+            // Vertical into load pad
+            TraceSegment {
+                id: 5,
+                uuid: String::new(),
+                start_mm: [13.0, 19.0],
+                end_mm: [13.0, 25.0],
+                width_mm: 0.30,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let target_i = 0.50f32;
+    project.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "V5".into(),
+        net_id: 1,
+        footprint_id: Some(1),
+        pad_id: Some(1),
+        voltage_v: 5.0,
+        series_resistance_ohm: 0.0,
+        enabled: true,
+    });
+    project.boundary_conditions.current_loads.push(CurrentLoad {
+        name: "Load".into(),
+        net_id: 1,
+        footprint_id: Some(2),
+        pad_id: Some(2),
+        return_pad_id: None,
+        is_source: false,
+        current_a: target_i,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.15,
+        VramBudget {
+            budget_bytes: 512 * 1024 * 1024,
+        },
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+
+    let res = crate::solve_ir_drop(
+        &crate::ComputeContext::cpu_only(),
+        &grid,
+        &crate::IrDropConfig::default(),
+        None,
+        None,
+        &CancellationToken::new(),
+    )
+    .expect("solve ir");
+
+    for seg_id in 1..=5u32 {
+        let got = res
+            .element_metrics
+            .get(&ElementId::Segment(seg_id))
+            .and_then(|m| m.current_a)
+            .unwrap_or_else(|| panic!("missing current_a on segment {seg_id}"));
+        let rel_err = (got - target_i).abs() / target_i;
+        assert!(
+            rel_err < 0.05,
+            "KCL violated on segment {seg_id}: expected {target_i:.3} A, got {got:.3} A (rel_err={:.1}%)",
+            rel_err * 100.0
+        );
+    }
+
+    // Verify Current [A] probe readout on the 45-degree diagonal segment
+    let probe = Probe {
+        id: 1,
+        name: "DiagTrace".into(),
+        enabled: true,
+        position_mm: [11.0, 17.0, grid.layer_z_mm[0]],
+        radius_mm: 0.5,
+        scope: ProbeScope::LayerDisk { copper_layer_idx: 0 },
+        aggregation: ProbeAggregation::Mean,
+        color: HexColor::from_rgb(0x38, 0xBD, 0xF8),
+    };
+    let samples = crate::evaluate_probes(&grid, &res.current_a, &[probe], true);
+    assert_eq!(samples.len(), 1);
+    let probe_i = samples[0].1 as f32;
+    assert!(
+        (probe_i - target_i).abs() / target_i < 0.05,
+        "Current [A] probe mismatch on diagonal trace: expected {target_i:.3} A, got {probe_i:.3} A"
+    );
 }

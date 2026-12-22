@@ -59,6 +59,7 @@ pub enum FieldQuantity {
     TemperatureC,
     VoltageV,
     VoltageDropMv,
+    CurrentA,
     CurrentDensityAMm2,
     PowerDensityMwMm3,
 }
@@ -68,6 +69,7 @@ impl FieldQuantity {
         FieldQuantity::TemperatureC,
         FieldQuantity::VoltageV,
         FieldQuantity::VoltageDropMv,
+        FieldQuantity::CurrentA,
         FieldQuantity::CurrentDensityAMm2,
         FieldQuantity::PowerDensityMwMm3,
     ];
@@ -77,6 +79,7 @@ impl FieldQuantity {
             FieldQuantity::TemperatureC => "Temperature",
             FieldQuantity::VoltageV => "Voltage",
             FieldQuantity::VoltageDropMv => "Voltage Drop",
+            FieldQuantity::CurrentA => "Current",
             FieldQuantity::CurrentDensityAMm2 => "Current Density",
             FieldQuantity::PowerDensityMwMm3 => "Power Density",
         }
@@ -87,7 +90,8 @@ impl FieldQuantity {
             FieldQuantity::TemperatureC => "Temp",
             FieldQuantity::VoltageV => "Voltage",
             FieldQuantity::VoltageDropMv => "ΔV Drop",
-            FieldQuantity::CurrentDensityAMm2 => "Current",
+            FieldQuantity::CurrentA => "Current",
+            FieldQuantity::CurrentDensityAMm2 => "J Density",
             FieldQuantity::PowerDensityMwMm3 => "Power",
         }
     }
@@ -97,6 +101,7 @@ impl FieldQuantity {
             FieldQuantity::TemperatureC => "°C",
             FieldQuantity::VoltageV => "V",
             FieldQuantity::VoltageDropMv => "mV",
+            FieldQuantity::CurrentA => "A",
             FieldQuantity::CurrentDensityAMm2 => "A/mm²",
             FieldQuantity::PowerDensityMwMm3 => "mW/mm³",
         }

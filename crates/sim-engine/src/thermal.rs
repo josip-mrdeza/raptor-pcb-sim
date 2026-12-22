@@ -60,6 +60,7 @@ pub struct SimFrameSnapshot {
     pub temperature_c: Arc<Vec<f32>>,
     pub voltage_v: Arc<Vec<f32>>,
     pub voltage_drop_mv: Arc<Vec<f32>>,
+    pub current_a: Arc<Vec<f32>>,
     pub current_density_a_mm2: Arc<Vec<f32>>,
     pub power_density_mw_mm3: Arc<Vec<f32>>,
     pub temp_min_c: f32,
@@ -407,6 +408,10 @@ pub fn solve_coupled_thermal(
                         .as_ref()
                         .map(|r| Arc::clone(&r.voltage_drop_mv))
                         .unwrap_or_else(|| Arc::clone(&zero_field)),
+                    current_a: last_ir
+                        .as_ref()
+                        .map(|r| Arc::clone(&r.current_a))
+                        .unwrap_or_else(|| Arc::clone(&zero_field)),
                     current_density_a_mm2: last_ir
                         .as_ref()
                         .map(|r| Arc::clone(&r.current_density_a_mm2))
@@ -609,6 +614,9 @@ fn evaluate_ir_probes(
     }
     for (pid, val) in evaluate_probes(grid, &r.voltage_drop_mv, probes, true) {
         out.push((pid, FieldQuantity::VoltageDropMv, val));
+    }
+    for (pid, val) in evaluate_probes(grid, &r.current_a, probes, true) {
+        out.push((pid, FieldQuantity::CurrentA, val));
     }
     for (pid, val) in evaluate_probes(grid, &r.current_density_a_mm2, probes, true) {
         out.push((pid, FieldQuantity::CurrentDensityAMm2, val));

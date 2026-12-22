@@ -68,9 +68,9 @@ impl Default for SimDefaults {
     fn default() -> Self {
         Self {
             cell_size_mm: 0.20,
-            max_ir_iterations: 12000,
-            ir_convergence_tol: 5e-5,
-            sor_omega: 1.90,
+            max_ir_iterations: 16000,
+            ir_convergence_tol: 1e-5,
+            sor_omega: 1.92,
             thermal_duration_s: 30.0,
             thermal_ambient_c: 25.0,
             thermal_h_top: 12.0,

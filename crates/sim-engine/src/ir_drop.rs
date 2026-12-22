@@ -20,9 +20,9 @@ pub struct IrDropConfig {
 impl Default for IrDropConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 6000,
-            convergence_tol: 1e-4,
-            omega: 1.82,
+            max_iterations: 16000,
+            convergence_tol: 1e-5,
+            omega: 1.90,
             load_factor: 1.0,
             hotpath_count: 10,
         }
@@ -44,6 +44,8 @@ pub struct HotpathReport {
 pub struct IrDropResult {
     pub voltage_v: Arc<Vec<f32>>,
     pub voltage_drop_mv: Arc<Vec<f32>>,
+    /// Per-cell current magnitude [A] (exact KCL trace/via current on traces/arcs/vias, local cell flux on pours/pads).
+    pub current_a: Arc<Vec<f32>>,
     pub current_density_a_mm2: Arc<Vec<f32>>,
     /// Per-cell Joule heating [W].
     pub joule_power_w: Vec<f32>,
@@ -904,10 +906,10 @@ pub fn solve_ir_drop(
 fn effective_omega(grid: &SimGrid, requested: f32) -> f32 {
     let n_eff = (grid.nx.max(grid.ny) as f32).max(16.0);
     if n_eff >= 150.0 {
-        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.88);
-        requested.max(omega_opt).clamp(1.0, 1.88)
+        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.95);
+        requested.max(omega_opt).clamp(1.0, 1.95)
     } else {
-        requested.clamp(1.0, 1.88)
+        requested.clamp(1.0, 1.95)
     }
 }
 
@@ -1053,14 +1055,16 @@ fn postprocess_ir_drop(
     let dx = grid.cell_size_m;
 
     let mut voltage_drop_mv = vec![0.0f32; n];
+    let mut current_a = vec![0.0f32; n];
     let mut current_density_a_mm2 = vec![0.0f32; n];
     let mut joule_power_w = vec![0.0f32; n];
     let mut power_density_mw_mm3 = vec![0.0f32; n];
 
-    // Parallel per-row computation of ΔV, J, Joule power, and power density via Rayon.
+    // Parallel per-row computation of ΔV, I_cell, J, Joule power, and power density via Rayon.
     let (max_drop_mv, max_j, total_joule_w, mut element_metrics, trace_j_accum, mut candidates) =
         voltage_drop_mv
             .par_chunks_mut(nx)
+            .zip(current_a.par_chunks_mut(nx))
             .zip(current_density_a_mm2.par_chunks_mut(nx))
             .zip(joule_power_w.par_chunks_mut(nx))
             .zip(power_density_mw_mm3.par_chunks_mut(nx))
@@ -1084,7 +1088,7 @@ fn postprocess_ir_drop(
                     mut l_trace_j,
                     mut l_cands,
                 ),
-                 (row_global, (((drop_row, j_row), p_row), pd_row))| {
+                 (row_global, ((((drop_row, i_row), j_row), p_row), pd_row))| {
                     let l = row_global / ny;
                     let y = row_global % ny;
                     let base = l * plane + y * nx;
@@ -1156,6 +1160,7 @@ fn postprocess_ir_drop(
                         let area_mm2 = (dx * cu_t) * 1e6;
                         let j_a_mm2 = i_mag / area_mm2.max(1e-6);
 
+                        i_row[x] = i_mag;
                         j_row[x] = j_a_mm2;
                         p_row[x] = p_joule;
                         let vol_mm3 = (dx * dx * cu_t) * 1e9;
@@ -1231,9 +1236,22 @@ fn postprocess_ir_drop(
                 },
             );
 
-    // Populate per-trace / per-arc total current [A] = mean(J) * cross_section_mm2.
+    // Populate per-trace / per-arc total current [A] via exact discrete KCL cross-section flux cuts
+    // (invariant to trace angle, 45° staircase rasterization, and grid-width quantization),
+    // falling back to `mean(J) * cross_section_mm2` only for degenerate zero-length stubs.
+    let kcl_currents: Vec<(ElementId, Option<f32>)> = grid
+        .trace_geometries
+        .par_iter()
+        .map(|tg| (tg.element_id, compute_trace_kcl_current(grid, tg, voltage, g_eff)))
+        .collect();
+    for (eid, kcl_i) in kcl_currents {
+        if let Some(i_val) = kcl_i {
+            element_metrics.entry(eid).or_default().current_a = Some(i_val);
+        }
+    }
     for (eid, (j_sum, j_cnt)) in trace_j_accum {
         if j_cnt > 0
+            && element_metrics.get(&eid).and_then(|m| m.current_a).is_none()
             && let Some(&area_mm2) = grid.trace_cross_section_mm2.get(&eid)
         {
             let j_avg = (j_sum / j_cnt as f64) as f32;
@@ -1253,6 +1271,23 @@ fn postprocess_ir_drop(
             entry.current_a = Some(entry.current_a.unwrap_or(0.0).max(i_via));
         }
     }
+
+    // Project exact KCL trace/arc/via currents onto owned cells so `Current [A]` heatmaps and
+    // probes placed on traces read the exact branch current in Amperes.
+    current_a
+        .par_iter_mut()
+        .zip(grid.owner_element.par_iter())
+        .for_each(|(dst, owner)| {
+            if let Some(eid) = *owner
+                && matches!(
+                    eid,
+                    ElementId::Segment(_) | ElementId::Arc(_) | ElementId::Via(_)
+                )
+                && let Some(i_val) = element_metrics.get(&eid).and_then(|m| m.current_a)
+            {
+                *dst = i_val;
+            }
+        });
 
     candidates.par_sort_unstable_by(|a, b| {
         b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
@@ -1287,6 +1322,7 @@ fn postprocess_ir_drop(
     IrDropResult {
         voltage_v: Arc::new(voltage.to_vec()),
         voltage_drop_mv: Arc::new(voltage_drop_mv),
+        current_a: Arc::new(current_a),
         current_density_a_mm2: Arc::new(current_density_a_mm2),
         joule_power_w,
         power_density_mw_mm3: Arc::new(power_density_mw_mm3),
@@ -1298,6 +1334,130 @@ fn postprocess_ir_drop(
         iterations,
         residual,
         used_gpu,
+    }
+}
+
+/// Computes exact discrete KCL branch current [A] across perpendicular cross-section cuts of a
+/// trace or arc segment. By discrete Gauss's divergence theorem on the finite-volume resistor
+/// network, summing `g_edge * (V_u - V_v)` over all edges crossing a cut plane is invariant to
+/// trace angle (0°/45°/90°), grid-width quantization, and endpoint/pad overlaps.
+fn compute_trace_kcl_current(
+    grid: &SimGrid,
+    tg: &crate::grid::TraceGeometry,
+    voltage: &[f32],
+    g_eff: &[f32],
+) -> Option<f32> {
+    if tg.net_id == 0 || tg.layer_idx >= grid.num_layers {
+        return None;
+    }
+    let dx_seg = tg.end_mm[0] - tg.start_mm[0];
+    let dy_seg = tg.end_mm[1] - tg.start_mm[1];
+    let len = dx_seg.hypot(dy_seg);
+    if len < 1e-4 {
+        return None;
+    }
+
+    let tx = dx_seg / len;
+    let ty = dy_seg / len;
+    let nx_n = -ty;
+    let ny_n = tx;
+    let cell = grid.cell_size_mm;
+    let half_w = 0.5 * tg.width_mm.max(cell * 1.1) + 0.85 * cell;
+    let r_box = half_w + cell;
+    let plane = grid.nx * grid.ny;
+    let layer_base = tg.layer_idx * plane;
+
+    let fracs: &[f32] = if len >= 3.0 * cell {
+        &[0.25, 0.50, 0.75]
+    } else {
+        &[0.50]
+    };
+
+    let mut cut_values = Vec::with_capacity(fracs.len());
+    for &frac in fracs {
+        let px = tg.start_mm[0] + frac * dx_seg;
+        let py = tg.start_mm[1] + frac * dy_seg;
+
+        let ix0 = ((px - r_box - grid.origin_mm[0]) / cell)
+            .floor()
+            .max(0.0) as usize;
+        let ix1 = ((px + r_box - grid.origin_mm[0]) / cell)
+            .ceil()
+            .min(grid.nx.saturating_sub(1) as f32) as usize;
+        let iy0 = ((py - r_box - grid.origin_mm[1]) / cell)
+            .floor()
+            .max(0.0) as usize;
+        let iy1 = ((py + r_box - grid.origin_mm[1]) / cell)
+            .ceil()
+            .min(grid.ny.saturating_sub(1) as f32) as usize;
+
+        if ix0 > ix1 || iy0 > iy1 {
+            continue;
+        }
+
+        let mut flux_a = 0.0f64;
+        let mut crossed = 0u32;
+
+        for y in iy0..=iy1 {
+            let cy_u = grid.origin_mm[1] + (y as f32 + 0.5) * cell;
+            let row = layer_base + y * grid.nx;
+            for x in ix0..=ix1 {
+                let u = row + x;
+                if grid.copper_mask[u] == 0 || grid.net_id[u] != tg.net_id {
+                    continue;
+                }
+                let cx_u = grid.origin_mm[0] + (x as f32 + 0.5) * cell;
+                let s_u = (cx_u - px) * tx + (cy_u - py) * ty;
+                let g_u = g_eff[u];
+                let v_u = voltage[u];
+
+                // Visit +X and +Y edges only so each undirected grid edge is counted at most once.
+                let neighbors = [
+                    (x + 1 < grid.nx).then_some((u + 1, cx_u + cell, cy_u)),
+                    (y + 1 < grid.ny).then_some((u + grid.nx, cx_u, cy_u + cell)),
+                ];
+                for nb in neighbors.into_iter().flatten() {
+                    let (v, cx_v, cy_v) = nb;
+                    if grid.copper_mask[v] == 0 || grid.net_id[v] != tg.net_id {
+                        continue;
+                    }
+                    let s_v = (cx_v - px) * tx + (cy_v - py) * ty;
+                    let dir_sign = if s_u < 0.0 && s_v >= 0.0 {
+                        1.0f64
+                    } else if s_v < 0.0 && s_u >= 0.0 {
+                        -1.0f64
+                    } else {
+                        continue;
+                    };
+                    let mx = 0.5 * (cx_u + cx_v) - px;
+                    let my = 0.5 * (cy_u + cy_v) - py;
+                    let perp = (mx * nx_n + my * ny_n).abs();
+                    if perp > half_w {
+                        continue;
+                    }
+                    let g_v = g_eff[v];
+                    let g_edge = (2.0 * g_u * g_v) / (g_u + g_v + 1e-30);
+                    let i_edge = (g_edge * (v_u - voltage[v])) as f64;
+                    flux_a += dir_sign * i_edge;
+                    crossed += 1;
+                }
+            }
+        }
+
+        if crossed > 0 {
+            cut_values.push(flux_a.abs() as f32);
+        }
+    }
+
+    if cut_values.is_empty() {
+        return None;
+    }
+    cut_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = cut_values.len() / 2;
+    if cut_values.len().is_multiple_of(2) {
+        Some(0.5 * (cut_values[mid - 1] + cut_values[mid]))
+    } else {
+        Some(cut_values[mid])
     }
 }
 
