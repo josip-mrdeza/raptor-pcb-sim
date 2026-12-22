@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pcb-core",
+    "crates/kicad-io",
+    "crates/pcb-mesh3d",
+    "crates/sim-engine",
+    "crates/raptor-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Josip Mrdeža"]
+
+[workspace.dependencies]
+pcb-core = { path = "crates/pcb-core" }
+kicad-io = { path = "crates/kicad-io" }
+pcb-mesh3d = { path = "crates/pcb-mesh3d" }
+sim-engine = { path = "crates/sim-engine" }
+
+eframe = "0.38.1"
+egui = "0.38.1"
+egui-wgpu = "0.38.1"
+wgpu = "30.0.2"
+egui_plot = "0.39.0"
+
+glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+rayon = "1.12.0"
+crossbeam-channel = "0.5.17"
+earcutr = "0.5.0"
+gltf = "1.4.1"
+tobj = "4.0.5"
+stl_io = "0.11.1"
+zstd = "0.14.5"
+base64 = "0.23.1"
+sha2 = "0.11.3"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+directories = "6.0.0"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+pollster = "1.0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

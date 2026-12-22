@@ -1,0 +1,32 @@
+[package]
+name = "raptor-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "raptor-app"
+path = "src/main.rs"
+
+[dependencies]
+pcb-core = { workspace = true }
+kicad-io = { workspace = true }
+pcb-mesh3d = { workspace = true }
+sim-engine = { workspace = true }
+
+eframe = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+wgpu = { workspace = true }
+egui_plot = { workspace = true }
+
+glam = { workspace = true }
+bytemuck = { workspace = true }
+rayon = { workspace = true }
+crossbeam-channel = { workspace = true }
+rfd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+pollster = { workspace = true }

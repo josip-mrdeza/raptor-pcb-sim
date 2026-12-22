@@ -1,0 +1,43 @@
+# Raptor PCB Simulator (`raptor-pcb-sim`)
+
+GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
+
+## Overview (Phase 1 MVP)
+
+- **KiCad 10 Native Input:** Parses `.kicad_pcb` and `.kicad_sch` (with KiCad 7–9 compatibility), including stackup definitions, copper zones, vias, traces, arcs, footprints, schematic TDP/value merging, and KiCad 10 ZSTD+Base64 `embedded_files` (`kicad-embed://`).
+- **Fully Assembled 3D PBR Viewport:** Custom `wgpu` 3D renderer inside `eframe`/`egui` with GPU instancing, 3-tier model assembly (embedded/external `.wrl`/`.glb`/`.obj`/`.stl`, parametric IPC-7351 procedural packages, courtyard fallback), BVH element picking, and live heatmap overlays.
+- **Portable GPU Compute + CPU Fallback:** Runs `wgpu` WGSL compute shaders with time-sliced submissions and a VRAM budget guard, automatically falling back to multithreaded `rayon` CPU solvers. Includes a feature-gated `cuda` slot for a future native CUDA backend.
+- **Phase 1 Physics Solvers:**
+  - 2.5D Multi-Layer DC IR Drop, Voltage Drop, Current Density & Hotpath Solver (Red-Black SOR)
+  - Coupled 2.5D/3D Layered Transient Thermal Solver with optional 2-way electro-thermal resistance feedback
+- **Spatial Probes & Side-Menu Time Graphs:** Layer-locked 2D disk or 3D sphere probes with strict radius filtering, sub-cell interpolation, color-coded `egui_plot` time-series charts, LTTB downsampling, and CSV export.
+- **Editable JSON Color Schema & Presets:** Material Design 3 Dark theme with purple accents by default, stored as human-readable hex strings inside portable `raptor_presets.json` next to the app directory (with `%APPDATA%` fallback).
+
+## Workspace Layout
+
+| Crate | Responsibility |
+|---|---|
+| `crates/pcb-core` | Canonical PCB IR, materials, boundary conditions, probes, LTTB, color schema, JSON presets |
+| `crates/kicad-io` | KiCad 10 S-expression parser, ZSTD `embedded_files`, `.kicad_sch` merger |
+| `crates/pcb-mesh3d` | Board/copper/via extrusion, VRML/glTF/OBJ/STL loader, IPC-7351 procedural 3D, BVH picker |
+| `crates/sim-engine` | `ComputeBackend`, 2.5D rasterizer, DC IR Drop & Coupled Transient Thermal solvers |
+| `crates/raptor-app` | `eframe`/`egui` desktop UI, custom `wgpu` PBR viewport, cancellable `JobManager` |
+
+## Build & Run
+
+```powershell
+cargo build --release
+.\target\release\raptor-app.exe
+```
+
+Run tests:
+
+```powershell
+cargo test --workspace
+```
+
+## Roadmap
+
+- **Phase 1 (Current):** KiCad 10 import, 3D assembly, DC IR Drop & Hotpaths, Coupled Transient Thermal, Probes & Time Graphs, Editable JSON Theme & Presets.
+- **Phase 2 (Planned):** Electrostatics (E-field) & Thermo-Mechanical Stress (FEM).
+- **Phase 3 (Planned):** Full-Wave 3D FDTD EM, Near/Far-Field EM Radiation (FFT), & Optional Native CUDA backend.

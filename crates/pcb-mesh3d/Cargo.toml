@@ -1,0 +1,17 @@
+[package]
+name = "pcb-mesh3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pcb-core = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }
+rayon = { workspace = true }
+earcutr = { workspace = true }
+gltf = { workspace = true }
+tobj = { workspace = true }
+stl_io = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
