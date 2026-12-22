@@ -430,13 +430,81 @@ impl SimGrid {
             }
         }
 
-        // Map boundary conditions onto grid cells.
+        // Precompute effective trace/arc cross-sectional areas [mm²] for accurate per-trace current [A].
+        let mut trace_cross_section_mm2 =
+            std::collections::HashMap::with_capacity(project.segments.len() + project.arcs.len());
+        let layer_cu_mm = |lname: &str| -> f32 {
+            project
+                .stackup
+                .copper_layer_by_name(lname)
+                .map(|cl| cl.thickness_mm.max(0.015))
+                .unwrap_or(0.035)
+        };
+        for seg in &project.segments {
+            let w_eff = seg.width_mm.max(cell_mm * 1.1);
+            trace_cross_section_mm2
+                .insert(ElementId::Segment(seg.id), w_eff * layer_cu_mm(&seg.layer_name));
+        }
+        for arc in &project.arcs {
+            let w_eff = arc.width_mm.max(cell_mm * 1.1);
+            trace_cross_section_mm2
+                .insert(ElementId::Arc(arc.id), w_eff * layer_cu_mm(&arc.layer_name));
+        }
+
+        let mut grid = Self {
+            nx,
+            ny,
+            num_layers,
+            origin_mm: min_xy,
+            cell_size_mm: cell_mm,
+            cell_size_m: cell_mm * 1e-3,
+            layer_z_mm,
+            layer_names,
+            dz_m,
+            copper_mask,
+            net_id,
+            cu_thickness_m,
+            owner_element,
+            layer_fr4_thickness_m,
+            via_links,
+            trace_cross_section_mm2,
+            boundaries: BoundaryNodeLists::default(),
+            warnings,
+            sigma_cu_20: cu.electrical_conductivity_s_m as f32,
+            alpha_cu: cu.temp_coeff_per_k as f32,
+            k_cu: cu.thermal_k_xy as f32,
+            rho_cp_cu: (cu.density_kg_m3 * cu.specific_heat_j_kgk) as f32,
+            k_fr4_xy: fr4.thermal_k_xy as f32,
+            k_fr4_z: fr4.thermal_k_z as f32,
+            rho_cp_fr4: (fr4.density_kg_m3 * fr4.specific_heat_j_kgk) as f32,
+        };
+        grid.remap_boundaries(project);
+        Ok(grid)
+    }
+
+    /// Re-maps voltage sources, current loads/sinks, and component TDP onto an existing
+    /// rasterized `SimGrid` without re-rasterizing PCB copper geometry.
+    pub fn remap_boundaries(&mut self, project: &PcbProject) {
+        let total_cells = self.cell_count();
+        let plane_size = self.nx * self.ny;
+        let nx = self.nx;
+        let ny = self.ny;
+        let min_xy = self.origin_mm;
+        let cell_mm = self.cell_size_mm;
+
         let mut boundaries = BoundaryNodeLists {
             component_power_w: vec![0.0; total_cells],
             ..Default::default()
         };
 
-        // Full pad-area boundary mapping so currents/voltages distribute realistically across pads.
+        // Strip previous boundary-conflict warnings while preserving rasterization/coarsening warnings.
+        self.warnings
+            .retain(|w| !w.starts_with("Conflicting voltage sources on net "));
+
+        let layer_idx_of = |name: &str| -> Option<usize> {
+            self.layer_names.iter().position(|n| n == name)
+        };
+
         let find_pad_cells = |pad_id: u32| -> Vec<u32> {
             let Some(pad) = project.pads.iter().find(|p| p.id == pad_id) else {
                 return Vec::new();
@@ -450,15 +518,22 @@ impl SimGrid {
             let hy = (pad.size_mm[1] * 0.5).max(cell_mm * 0.5);
             let (sr, cr) = (-pad.rotation_deg).to_radians().sin_cos();
             let extent = hx.max(hy);
-            let ix0 = ((pad.pos_mm[0] - extent - min_xy[0]) / cell_mm).floor().max(0.0) as usize;
+            let ix0 = ((pad.pos_mm[0] - extent - min_xy[0]) / cell_mm)
+                .floor()
+                .max(0.0) as usize;
             let ix1 = ((pad.pos_mm[0] + extent - min_xy[0]) / cell_mm)
                 .ceil()
                 .min((nx - 1) as f32) as usize;
-            let iy0 = ((pad.pos_mm[1] - extent - min_xy[1]) / cell_mm).floor().max(0.0) as usize;
+            let iy0 = ((pad.pos_mm[1] - extent - min_xy[1]) / cell_mm)
+                .floor()
+                .max(0.0) as usize;
             let iy1 = ((pad.pos_mm[1] + extent - min_xy[1]) / cell_mm)
                 .ceil()
                 .min((ny - 1) as f32) as usize;
-            let is_round = matches!(pad.shape, pcb_core::PadShape::Circle | pcb_core::PadShape::Oval);
+            let is_round = matches!(
+                pad.shape,
+                pcb_core::PadShape::Circle | pcb_core::PadShape::Oval
+            );
             let mut cells = Vec::new();
             for iy in iy0..=iy1 {
                 let py = min_xy[1] + (iy as f32 + 0.5) * cell_mm;
@@ -475,7 +550,9 @@ impl SimGrid {
                     };
                     if inside {
                         let idx = l * plane_size + iy * nx + ix;
-                        if copper_mask[idx] != 0 && (pad.net_id == 0 || net_id[idx] == pad.net_id) {
+                        if self.copper_mask[idx] != 0
+                            && (pad.net_id == 0 || self.net_id[idx] == pad.net_id)
+                        {
                             cells.push(idx as u32);
                         }
                     }
@@ -500,7 +577,7 @@ impl SimGrid {
             if vs.net_id != 0 {
                 if let Some((prev_v, prev_name)) = seen_net_voltage.get(&vs.net_id) {
                     if (prev_v - vs.voltage_v).abs() > 1e-3 {
-                        warnings.push(format!(
+                        self.warnings.push(format!(
                             "Conflicting voltage sources on net '{}' (#{}): '{}' ({:.2} V) vs '{}' ({:.2} V) — causes a direct copper short.",
                             project.net_name(vs.net_id),
                             vs.net_id,
@@ -520,7 +597,7 @@ impl SimGrid {
                     boundaries.dirichlet_cells.push((c, vs.voltage_v));
                 }
             } else if let Some(c) = (0..total_cells)
-                .find(|&i| copper_mask[i] != 0 && net_id[i] == vs.net_id)
+                .find(|&i| self.copper_mask[i] != 0 && self.net_id[i] == vs.net_id)
                 .map(|i| i as u32)
             {
                 boundaries.dirichlet_cells.push((c, vs.voltage_v));
@@ -531,7 +608,6 @@ impl SimGrid {
             if !ld.enabled {
                 continue;
             }
-            // Positive current on a sink pulls out of the rail (-I KCL injection); source injects (+I).
             let total_i = if ld.is_source {
                 ld.current_a
             } else {
@@ -548,7 +624,6 @@ impl SimGrid {
                     }
                 }
             }
-            // Optional return pad (e.g. connector GND pin) closes the current loop across ground pours.
             if let Some(ret_pid) = ld.return_pad_id {
                 let ret_net = project
                     .pads
@@ -568,7 +643,6 @@ impl SimGrid {
             }
         }
 
-        // Distribute each component's TDP power across the footprint's body area on its mounted layer.
         for fp in &project.footprints {
             if fp.power_dissipation_w <= 1e-6 || fp.dnp {
                 continue;
@@ -592,54 +666,72 @@ impl SimGrid {
             }
         }
 
-        // Precompute effective trace/arc cross-sectional areas [mm²] for accurate per-trace current [A].
-        let mut trace_cross_section_mm2 =
-            std::collections::HashMap::with_capacity(project.segments.len() + project.arcs.len());
-        let layer_cu_mm = |lname: &str| -> f32 {
-            project
-                .stackup
-                .copper_layer_by_name(lname)
-                .map(|cl| cl.thickness_mm.max(0.015))
-                .unwrap_or(0.035)
-        };
-        for seg in &project.segments {
-            let w_eff = seg.width_mm.max(cell_mm * 1.1);
-            trace_cross_section_mm2
-                .insert(ElementId::Segment(seg.id), w_eff * layer_cu_mm(&seg.layer_name));
-        }
-        for arc in &project.arcs {
-            let w_eff = arc.width_mm.max(cell_mm * 1.1);
-            trace_cross_section_mm2
-                .insert(ElementId::Arc(arc.id), w_eff * layer_cu_mm(&arc.layer_name));
-        }
+        self.boundaries = boundaries;
+    }
 
-        Ok(Self {
-            nx,
-            ny,
-            num_layers,
-            origin_mm: min_xy,
-            cell_size_mm: cell_mm,
-            cell_size_m: cell_mm * 1e-3,
-            layer_z_mm,
-            layer_names,
-            dz_m,
-            copper_mask,
-            net_id,
-            cu_thickness_m,
-            owner_element,
-            layer_fr4_thickness_m,
-            via_links,
-            trace_cross_section_mm2,
-            boundaries,
-            warnings,
-            sigma_cu_20: cu.electrical_conductivity_s_m as f32,
-            alpha_cu: cu.temp_coeff_per_k as f32,
-            k_cu: cu.thermal_k_xy as f32,
-            rho_cp_cu: (cu.density_kg_m3 * cu.specific_heat_j_kgk) as f32,
-            k_fr4_xy: fr4.thermal_k_xy as f32,
-            k_fr4_z: fr4.thermal_k_z as f32,
-            rho_cp_fr4: (fr4.density_kg_m3 * fr4.specific_heat_j_kgk) as f32,
-        })
+    /// Deterministic hash of all copper/stackup geometry + grid discretization inputs
+    /// (excluding boundary conditions & component TDP so cached grids can be reused via `remap_boundaries`).
+    pub fn geometry_fingerprint(project: &PcbProject, cell_size_mm: f32, budget_bytes: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        project.name.hash(&mut h);
+        cell_size_mm.to_bits().hash(&mut h);
+        budget_bytes.hash(&mut h);
+        project.stackup.total_thickness_mm.to_bits().hash(&mut h);
+        for l in &project.stackup.layers {
+            l.name.hash(&mut h);
+            l.thickness_mm.to_bits().hash(&mut h);
+        }
+        project.outline.outer.len().hash(&mut h);
+        for p in &project.outline.outer {
+            p[0].to_bits().hash(&mut h);
+            p[1].to_bits().hash(&mut h);
+        }
+        project.segments.len().hash(&mut h);
+        for s in &project.segments {
+            s.id.hash(&mut h);
+            s.net_id.hash(&mut h);
+            s.layer_name.hash(&mut h);
+            s.start_mm[0].to_bits().hash(&mut h);
+            s.start_mm[1].to_bits().hash(&mut h);
+            s.end_mm[0].to_bits().hash(&mut h);
+            s.end_mm[1].to_bits().hash(&mut h);
+            s.width_mm.to_bits().hash(&mut h);
+        }
+        project.arcs.len().hash(&mut h);
+        for a in &project.arcs {
+            a.id.hash(&mut h);
+            a.net_id.hash(&mut h);
+            a.layer_name.hash(&mut h);
+            a.width_mm.to_bits().hash(&mut h);
+        }
+        project.vias.len().hash(&mut h);
+        for v in &project.vias {
+            v.id.hash(&mut h);
+            v.net_id.hash(&mut h);
+            v.pos_mm[0].to_bits().hash(&mut h);
+            v.pos_mm[1].to_bits().hash(&mut h);
+            v.size_mm.to_bits().hash(&mut h);
+            v.drill_mm.to_bits().hash(&mut h);
+        }
+        project.pads.len().hash(&mut h);
+        for p in &project.pads {
+            p.id.hash(&mut h);
+            p.net_id.hash(&mut h);
+            p.pos_mm[0].to_bits().hash(&mut h);
+            p.pos_mm[1].to_bits().hash(&mut h);
+            p.size_mm[0].to_bits().hash(&mut h);
+            p.size_mm[1].to_bits().hash(&mut h);
+        }
+        project.zones.len().hash(&mut h);
+        for z in &project.zones {
+            z.id.hash(&mut h);
+            z.net_id.hash(&mut h);
+            z.layer_name.hash(&mut h);
+            z.is_keepout.hash(&mut h);
+            z.filled_polygons.len().hash(&mut h);
+        }
+        h.finish()
     }
 }
 

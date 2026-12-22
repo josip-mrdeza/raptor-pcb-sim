@@ -377,7 +377,7 @@ impl UiColorSchema {
 }
 
 /// Perceptually uniform scientific colormaps for simulation heatmap overlays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ColormapKind {
     #[default]
     Inferno,

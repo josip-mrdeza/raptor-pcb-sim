@@ -1,6 +1,7 @@
 use crate::SimError;
 use pcb_core::ComputeBackendPref;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -75,6 +76,7 @@ pub struct WgpuComputeContext {
     pub queue: Arc<wgpu::Queue>,
     pub adapter_info: wgpu::AdapterInfo,
     pub limits: wgpu::Limits,
+    shader_cache: Mutex<HashMap<&'static str, wgpu::ShaderModule>>,
 }
 
 impl WgpuComputeContext {
@@ -127,7 +129,25 @@ impl WgpuComputeContext {
             queue: Arc::new(queue),
             adapter_info,
             limits,
+            shader_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Returns a cached compiled WGSL `ShaderModule` for `label`, compiling it only once per device.
+    pub fn cached_shader(&self, label: &'static str, source: &str) -> wgpu::ShaderModule {
+        if let Ok(guard) = self.shader_cache.lock()
+            && let Some(m) = guard.get(label)
+        {
+            return m.clone();
+        }
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        if let Ok(mut guard) = self.shader_cache.lock() {
+            guard.insert(label, module.clone());
+        }
+        module
     }
 
     pub fn capabilities(&self) -> ComputeCapabilities {

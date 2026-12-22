@@ -145,6 +145,8 @@ pub struct AppPreferences {
     pub step_converter_cmd: Option<String>,
     #[serde(default)]
     pub presets: BTreeMap<String, SimPreset>,
+    #[serde(default)]
+    pub recent_pcbs: Vec<PathBuf>,
 }
 
 fn default_schema_version() -> u32 {
@@ -349,11 +351,26 @@ impl Default for AppPreferences {
             kicad_3d_search_paths: default_kicad_search_paths(),
             step_converter_cmd: None,
             presets,
+            recent_pcbs: Vec::new(),
         }
     }
 }
 
 impl AppPreferences {
+    pub fn record_recent_pcb(&mut self, path: &Path) {
+        let mut clean = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = clean.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            clean = PathBuf::from(stripped);
+        }
+        let key = clean.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        self.recent_pcbs.retain(|p| {
+            p.to_string_lossy().to_ascii_lowercase().replace('\\', "/") != key
+        });
+        self.recent_pcbs.insert(0, clean);
+        self.recent_pcbs.truncate(10);
+    }
+
     pub fn save_named_preset(&mut self, name: impl Into<String>) {
         self.presets.insert(
             name.into(),
