@@ -67,10 +67,10 @@ pub struct SimDefaults {
 impl Default for SimDefaults {
     fn default() -> Self {
         Self {
-            cell_size_mm: 0.5,
-            max_ir_iterations: 4000,
-            ir_convergence_tol: 1e-4,
-            sor_omega: 1.82,
+            cell_size_mm: 0.20,
+            max_ir_iterations: 12000,
+            ir_convergence_tol: 5e-5,
+            sor_omega: 1.90,
             thermal_duration_s: 30.0,
             thermal_ambient_c: 25.0,
             thermal_h_top: 12.0,
@@ -305,8 +305,8 @@ impl Default for AppPreferences {
             "Fast Preview".to_string(),
             SimPreset {
                 sim_defaults: SimDefaults {
-                    cell_size_mm: 1.0,
-                    max_ir_iterations: 1500,
+                    cell_size_mm: 0.40,
+                    max_ir_iterations: 4000,
                     thermal_duration_s: 15.0,
                     sample_interval_s: 0.5,
                     ..SimDefaults::default()
@@ -322,9 +322,10 @@ impl Default for AppPreferences {
             "High-Res Signoff".to_string(),
             SimPreset {
                 sim_defaults: SimDefaults {
-                    cell_size_mm: 0.25,
-                    max_ir_iterations: 8000,
-                    ir_convergence_tol: 5e-5,
+                    cell_size_mm: 0.10,
+                    max_ir_iterations: 20000,
+                    ir_convergence_tol: 2e-5,
+                    sor_omega: 1.93,
                     thermal_duration_s: 60.0,
                     sample_interval_s: 0.5,
                     ..SimDefaults::default()

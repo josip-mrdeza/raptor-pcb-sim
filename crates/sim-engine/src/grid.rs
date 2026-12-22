@@ -103,12 +103,12 @@ impl SimGrid {
         let num_layers = copper_layers.len().max(1);
         let mut warnings = Vec::new();
 
-        let mut cell_mm = requested_cell_mm.clamp(0.1, 5.0);
+        let mut cell_mm = requested_cell_mm.clamp(0.05, 5.0);
         let mut nx = (width_mm / cell_mm).ceil().max(4.0) as usize;
         let mut ny = (height_mm / cell_mm).ceil().max(4.0) as usize;
 
-        // Auto-coarsen if grid would exceed VRAM budget (or sane cap for responsive Phase 1).
-        while vram_budget.check(nx, ny, num_layers).is_err() || nx * ny * num_layers > 2_500_000 {
+        // Auto-coarsen if grid would exceed VRAM budget (or sane cap for responsive UI).
+        while vram_budget.check(nx, ny, num_layers).is_err() || nx * ny * num_layers > 8_000_000 {
             if cell_mm >= 5.0 {
                 return Err(SimError::VramExceeded {
                     estimated_mb: VramBudget::estimate_bytes(nx, ny, num_layers) as f64
@@ -234,7 +234,33 @@ impl SimGrid {
                     );
                 }
 
-                // 3. Pads
+                // 2b. Trace arcs (discretized into 16 sub-capsules preserving exact ownership)
+                for arc in &project.arcs {
+                    if &arc.layer_name != lname {
+                        continue;
+                    }
+                    let pts = discretize_arc_3pt(arc.start_mm, arc.mid_mm, arc.end_mm, 16);
+                    for w in pts.windows(2) {
+                        rasterize_capsule(
+                            w[0],
+                            w[1],
+                            arc.width_mm,
+                            min_xy,
+                            cell_mm,
+                            nx,
+                            ny,
+                            arc.net_id,
+                            cu_t,
+                            ElementId::Arc(arc.id),
+                            &mut mask,
+                            &mut nets,
+                            &mut thick,
+                            &mut owners,
+                        );
+                    }
+                }
+
+                // 3. Pads (honoring rotation_deg and Circle/Oval shapes)
                 for pad in &project.pads {
                     let on_layer = pad.layers.iter().any(|pl| pl == "*.Cu" || pl == lname);
                     if !on_layer || pad.kind == pcb_core::PadKind::NpThruHole {
@@ -243,6 +269,8 @@ impl SimGrid {
                     rasterize_pad(
                         pad.pos_mm,
                         pad.size_mm,
+                        pad.rotation_deg,
+                        pad.shape,
                         min_xy,
                         cell_mm,
                         nx,
@@ -363,39 +391,113 @@ impl SimGrid {
             ..Default::default()
         };
 
-        let find_pad_cell = |pad_id: u32| -> Option<u32> {
-            let pad = project.pads.iter().find(|p| p.id == pad_id)?;
-            let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
-            let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
-            if cx < 0 || cy < 0 || cx >= nx as isize || cy >= ny as isize {
-                return None;
-            }
+        // Full pad-area boundary mapping so currents/voltages distribute realistically across pads.
+        let find_pad_cells = |pad_id: u32| -> Vec<u32> {
+            let Some(pad) = project.pads.iter().find(|p| p.id == pad_id) else {
+                return Vec::new();
+            };
             let l = pad
                 .layers
                 .iter()
                 .find_map(|ln| layer_idx_of(ln))
                 .unwrap_or(0);
-            Some((l * plane_size + cy as usize * nx + cx as usize) as u32)
+            let hx = (pad.size_mm[0] * 0.5).max(cell_mm * 0.5);
+            let hy = (pad.size_mm[1] * 0.5).max(cell_mm * 0.5);
+            let (sr, cr) = (-pad.rotation_deg).to_radians().sin_cos();
+            let extent = hx.max(hy);
+            let ix0 = ((pad.pos_mm[0] - extent - min_xy[0]) / cell_mm).floor().max(0.0) as usize;
+            let ix1 = ((pad.pos_mm[0] + extent - min_xy[0]) / cell_mm)
+                .ceil()
+                .min((nx - 1) as f32) as usize;
+            let iy0 = ((pad.pos_mm[1] - extent - min_xy[1]) / cell_mm).floor().max(0.0) as usize;
+            let iy1 = ((pad.pos_mm[1] + extent - min_xy[1]) / cell_mm)
+                .ceil()
+                .min((ny - 1) as f32) as usize;
+            let is_round = matches!(pad.shape, pcb_core::PadShape::Circle | pcb_core::PadShape::Oval);
+            let mut cells = Vec::new();
+            for iy in iy0..=iy1 {
+                let py = min_xy[1] + (iy as f32 + 0.5) * cell_mm;
+                let dy = py - pad.pos_mm[1];
+                for ix in ix0..=ix1 {
+                    let px = min_xy[0] + (ix as f32 + 0.5) * cell_mm;
+                    let dx = px - pad.pos_mm[0];
+                    let lx = dx * cr - dy * sr;
+                    let ly = dx * sr + dy * cr;
+                    let inside = if is_round {
+                        (lx / hx.max(1e-4)).powi(2) + (ly / hy.max(1e-4)).powi(2) <= 1.0
+                    } else {
+                        lx.abs() <= hx && ly.abs() <= hy
+                    };
+                    if inside {
+                        cells.push((l * plane_size + iy * nx + ix) as u32);
+                    }
+                }
+            }
+            if cells.is_empty() {
+                let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+                let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+                if cx >= 0 && cy >= 0 && cx < nx as isize && cy < ny as isize {
+                    cells.push((l * plane_size + cy as usize * nx + cx as usize) as u32);
+                }
+            }
+            cells
         };
 
         for vs in &project.boundary_conditions.voltage_sources {
-            let cell = vs
-                .pad_id
-                .and_then(find_pad_cell)
-                .or_else(|| {
-                    (0..total_cells).find(|&i| copper_mask[i] != 0 && net_id[i] == vs.net_id).map(|i| i as u32)
-                });
-            if let Some(c) = cell {
+            if !vs.enabled {
+                continue;
+            }
+            let cells = vs.pad_id.map(find_pad_cells).unwrap_or_default();
+            if !cells.is_empty() {
+                for c in cells {
+                    boundaries.dirichlet_cells.push((c, vs.voltage_v));
+                }
+            } else if let Some(c) = (0..total_cells)
+                .find(|&i| copper_mask[i] != 0 && net_id[i] == vs.net_id)
+                .map(|i| i as u32)
+            {
                 boundaries.dirichlet_cells.push((c, vs.voltage_v));
             }
         }
 
         for (load_idx, ld) in project.boundary_conditions.current_loads.iter().enumerate() {
-            if let Some(c) = ld.pad_id.and_then(find_pad_cell) {
-                // Positive load current sinks out of the rail -> negative KCL injection.
-                boundaries
-                    .current_injections
-                    .push((c, -ld.current_a, ld.net_id, load_idx));
+            if !ld.enabled {
+                continue;
+            }
+            // Positive current on a sink pulls out of the rail (-I KCL injection); source injects (+I).
+            let total_i = if ld.is_source {
+                ld.current_a
+            } else {
+                -ld.current_a
+            };
+            if let Some(pid) = ld.pad_id {
+                let cells = find_pad_cells(pid);
+                if !cells.is_empty() {
+                    let per_cell = total_i / cells.len() as f32;
+                    for c in cells {
+                        boundaries
+                            .current_injections
+                            .push((c, per_cell, ld.net_id, load_idx));
+                    }
+                }
+            }
+            // Optional return pad (e.g. connector GND pin) closes the current loop across ground pours.
+            if let Some(ret_pid) = ld.return_pad_id {
+                let ret_net = project
+                    .pads
+                    .iter()
+                    .find(|p| p.id == ret_pid)
+                    .map(|p| p.net_id)
+                    .unwrap_or(0);
+                let ret_cells = find_pad_cells(ret_pid);
+                if !ret_cells.is_empty() {
+                    let per_cell = -total_i / ret_cells.len() as f32;
+                    for c in ret_cells {
+                        boundaries
+                            .current_injections
+                            .push((c, per_cell, ret_net, load_idx));
+                    }
+                }
             }
         }
 
@@ -518,6 +620,8 @@ fn rasterize_capsule(
 fn rasterize_pad(
     center: [f32; 2],
     size: [f32; 2],
+    rot_deg: f32,
+    shape: pcb_core::PadShape,
     origin: [f32; 2],
     cell_mm: f32,
     nx: usize,
@@ -532,19 +636,66 @@ fn rasterize_pad(
 ) {
     let hx = (size[0] * 0.5).max(cell_mm * 0.55);
     let hy = (size[1] * 0.5).max(cell_mm * 0.55);
-    let ix0 = ((center[0] - hx - origin[0]) / cell_mm).floor().max(0.0) as usize;
-    let ix1 = ((center[0] + hx - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
-    let iy0 = ((center[1] - hy - origin[1]) / cell_mm).floor().max(0.0) as usize;
-    let iy1 = ((center[1] + hy - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+    let extent = hx.max(hy);
+    let ix0 = ((center[0] - extent - origin[0]) / cell_mm).floor().max(0.0) as usize;
+    let ix1 = ((center[0] + extent - origin[0]) / cell_mm).ceil().min((nx - 1) as f32) as usize;
+    let iy0 = ((center[1] - extent - origin[1]) / cell_mm).floor().max(0.0) as usize;
+    let iy1 = ((center[1] + extent - origin[1]) / cell_mm).ceil().min((ny - 1) as f32) as usize;
+    let (sr, cr) = (-rot_deg).to_radians().sin_cos();
+    let is_round = matches!(shape, pcb_core::PadShape::Circle | pcb_core::PadShape::Oval);
     for iy in iy0..=iy1 {
+        let py = origin[1] + (iy as f32 + 0.5) * cell_mm;
+        let dy = py - center[1];
         for ix in ix0..=ix1 {
-            let idx = iy * nx + ix;
-            mask[idx] = 1;
-            nets[idx] = net;
-            thick[idx] = cu_t;
-            owners[idx] = Some(owner);
+            let px = origin[0] + (ix as f32 + 0.5) * cell_mm;
+            let dx = px - center[0];
+            let lx = dx * cr - dy * sr;
+            let ly = dx * sr + dy * cr;
+            let inside = if is_round {
+                (lx / hx).powi(2) + (ly / hy).powi(2) <= 1.0
+            } else {
+                lx.abs() <= hx && ly.abs() <= hy
+            };
+            if inside {
+                let idx = iy * nx + ix;
+                mask[idx] = 1;
+                nets[idx] = net;
+                thick[idx] = cu_t;
+                owners[idx] = Some(owner);
+            }
         }
     }
+}
+
+fn discretize_arc_3pt(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], steps: usize) -> Vec<[f32; 2]> {
+    let d = 2.0 * (p0[0] * (p1[1] - p2[1]) + p1[0] * (p2[1] - p0[1]) + p2[0] * (p0[1] - p1[1]));
+    if d.abs() < 1e-6 {
+        return vec![p0, p2];
+    }
+    let p0_sq = p0[0] * p0[0] + p0[1] * p0[1];
+    let p1_sq = p1[0] * p1[0] + p1[1] * p1[1];
+    let p2_sq = p2[0] * p2[0] + p2[1] * p2[1];
+    let cx = (p0_sq * (p1[1] - p2[1]) + p1_sq * (p2[1] - p0[1]) + p2_sq * (p0[1] - p1[1])) / d;
+    let cy = (p0_sq * (p2[0] - p1[0]) + p1_sq * (p0[0] - p2[0]) + p2_sq * (p1[0] - p0[0])) / d;
+    let r = ((p0[0] - cx).powi(2) + (p0[1] - cy).powi(2)).sqrt();
+    let a0 = (p0[1] - cy).atan2(p0[0] - cx);
+    let a1 = (p1[1] - cy).atan2(p1[0] - cx);
+    let a2 = (p2[1] - cy).atan2(p2[0] - cx);
+    let tau = std::f32::consts::TAU;
+    let norm = |a: f32| a.rem_euclid(tau);
+    let span_ccw = norm(a2 - a0);
+    let mid_ccw = norm(a1 - a0);
+    let sweep = if mid_ccw <= span_ccw {
+        span_ccw
+    } else {
+        span_ccw - tau
+    };
+    let mut out = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = a0 + sweep * (i as f32 / steps as f32);
+        out.push([cx + r * a.cos(), cy + r * a.sin()]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

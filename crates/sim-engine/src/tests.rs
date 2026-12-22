@@ -465,3 +465,59 @@ fn test_solver_cancellation_no_hang() {
         start.elapsed()
     );
 }
+
+#[test]
+fn test_high_res_return_pin_ground_bounce_and_coupled_solve() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.25,
+        budget,
+        &CancellationToken::new(),
+    )
+    .expect("build high-res grid");
+    assert!(grid.nx >= 200 && grid.ny >= 140, "expected high-res grid, got {}x{}", grid.nx, grid.ny);
+
+    // Ensure auto-inferred load on J2 carries a return GND pad so return current enters the GND plane.
+    assert!(
+        project
+            .boundary_conditions
+            .current_loads
+            .iter()
+            .any(|l| l.return_pad_id.is_some()),
+        "expected connector load with return GND pad"
+    );
+
+    let gnd_net_id = project
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .expect("GND net")
+        .id;
+    let ctx = crate::ComputeContext::cpu_only();
+    let cfg = crate::IrDropConfig {
+        max_iterations: 4000,
+        convergence_tol: 1e-4,
+        omega: 1.90,
+        load_factor: 1.0,
+        hotpath_count: 5,
+    };
+    let res = crate::solve_ir_drop(&ctx, &grid, &cfg, None, None, &CancellationToken::new())
+        .expect("high-res IR drop solve");
+
+    let max_gnd_j = (0..grid.cell_count())
+        .filter(|&i| grid.copper_mask[i] != 0 && grid.net_id[i] == gnd_net_id)
+        .map(|i| res.current_density_a_mm2[i])
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_gnd_j > 0.1,
+        "expected non-zero GND return current density from connector return pin, got {max_gnd_j}"
+    );
+}

@@ -191,6 +191,58 @@ pub fn solve_ir_drop(
         }
     }
 
+    // O(N) BFS anchor guard: ensure every active connected copper component reaches at least one
+    // Dirichlet anchor. Floating islands with current injection have no finite KCL solution and
+    // would otherwise drift toward ±∞, destabilizing iterative solvers and GPU/CPU parity.
+    {
+        let nx = grid.nx;
+        let ny = grid.ny;
+        let plane = nx * ny;
+        let mut anchored = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        for i in 0..n {
+            if fixed_flag[i] != 0 && grid.copper_mask[i] != 0 {
+                anchored[i] = true;
+                queue.push_back(i);
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            let my_net = grid.net_id[idx];
+            let rem = idx % plane;
+            let y = rem / nx;
+            let x = rem % nx;
+            let mut try_push = |nb: usize| {
+                if !anchored[nb] && grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
+                    anchored[nb] = true;
+                    queue.push_back(nb);
+                }
+            };
+            if x > 0 {
+                try_push(idx - 1);
+            }
+            if x + 1 < nx {
+                try_push(idx + 1);
+            }
+            if y > 0 {
+                try_push(idx - nx);
+            }
+            if y + 1 < ny {
+                try_push(idx + nx);
+            }
+            let vs = csr.offset[idx] as usize;
+            let vc = csr.count[idx] as usize;
+            for entry in &csr.entries[vs..vs + vc] {
+                try_push(entry.neighbor as usize);
+            }
+        }
+        for i in 0..n {
+            if grid.copper_mask[i] != 0 && !anchored[i] {
+                fixed_flag[i] = 1;
+                injection_a[i] = 0.0;
+            }
+        }
+    }
+
     let (iterations, residual, used_gpu) = if let Some(gpu) = &ctx.gpu {
         let res = solve_ir_drop_wgpu(
             gpu,
@@ -231,6 +283,16 @@ pub fn solve_ir_drop(
     ))
 }
 
+fn effective_omega(grid: &SimGrid, requested: f32) -> f32 {
+    let n_eff = (grid.nx.max(grid.ny) as f32).max(16.0);
+    if n_eff >= 150.0 {
+        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.94);
+        requested.max(omega_opt).clamp(1.0, 1.94)
+    } else {
+        requested.clamp(1.0, 1.94)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_ir_drop_cpu(
     grid: &SimGrid,
@@ -245,7 +307,7 @@ fn solve_ir_drop_cpu(
     let nx = grid.nx;
     let ny = grid.ny;
     let plane = nx * ny;
-    let omega = config.omega.clamp(1.0, 1.95);
+    let omega = effective_omega(grid, config.omega);
     let load_factor = config.load_factor;
 
     let mut iters = 0u32;
@@ -402,6 +464,7 @@ fn solve_ir_drop_wgpu(
         cache: None,
     });
 
+    let omega = effective_omega(grid, config.omega);
     let mk_uniform = |parity: u32| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ir_params"),
@@ -410,7 +473,7 @@ fn solve_ir_drop_wgpu(
                 ny: grid.ny as u32,
                 num_layers: grid.num_layers as u32,
                 parity,
-                omega: config.omega.clamp(1.0, 1.95),
+                omega,
                 inv_cell_sq_dummy: 0.0,
                 load_factor: config.load_factor,
                 _pad: 0.0,
@@ -500,7 +563,7 @@ fn solve_ir_drop_wgpu(
     let wg_z = grid.num_layers as u32;
 
     // Time-sliced submissions keep Windows WDDM responsive & enable immediate cancellation.
-    let slice_iters = 64u32;
+    let slice_iters = 128u32;
     let mut iters = 0u32;
     let mut last_residual = f32::INFINITY;
     let mut prev_v = voltage.to_vec();
