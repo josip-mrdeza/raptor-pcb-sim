@@ -6,6 +6,7 @@ pub enum SolverId {
     DcIrDrop,
     #[default]
     ElectroThermalCoupled,
+    TransientCircuitMna,
     TransientThermal,
     // Phase 2 (planned slots)
     ElectrostaticsEField,
@@ -29,11 +30,19 @@ pub fn all_solvers() -> &'static [SolverMeta] {
     &[
         SolverMeta {
             id: SolverId::ElectroThermalCoupled,
-            name: "Coupled Electro-Thermal (IR + Thermal)",
+            name: "Coupled MNA RLC + Electro-Thermal",
             phase: 1,
             available: true,
-            description: "2.5D DC IR drop & Joule heating coupled with transient 3D-layered thermal diffusion and σ(T) feedback.",
-            time_axis_label: "Time [s]",
+            description: "Transient f64 MNA RLC circuit solver coupled with 2.5D GPU copper IR drop, Joule heating, and 3D-layered transient thermal diffusion.",
+            time_axis_label: "Time [ms / s]",
+        },
+        SolverMeta {
+            id: SolverId::TransientCircuitMna,
+            name: "Transient RLC Circuit (MNA Fast)",
+            phase: 1,
+            available: true,
+            description: "Pure-Rust double-precision adaptive BE/Trapezoidal MNA solver extracting R, L, C (+ESR/DCR), diodes, and MOSFETs for instant pin waveforms.",
+            time_axis_label: "Time [µs / ms]",
         },
         SolverMeta {
             id: SolverId::DcIrDrop,

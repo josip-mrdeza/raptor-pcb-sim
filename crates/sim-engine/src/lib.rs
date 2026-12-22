@@ -10,6 +10,8 @@ pub mod cuda_stub;
 mod gpu_raster;
 pub mod grid;
 pub mod ir_drop;
+pub mod mna;
+pub mod mna_extract;
 pub mod probe_eval;
 pub mod registry;
 pub mod thermal;
@@ -19,9 +21,17 @@ pub use backend::{
 };
 pub use grid::{BoundaryNodeLists, SimGrid, TraceGeometry, ViaLink};
 pub use ir_drop::{HotpathReport, IrDropConfig, IrDropResult, solve_ir_drop};
+pub use mna::{MnaConfig, MnaResult, solve_transient_mna};
+pub use mna_extract::{
+    ExtractedCircuit, ExtractedComponent, ExtractedKind, SiUnitKind,
+    describe_footprint_electrical_model, extract_circuit_from_project, fmt_si, parse_si_value,
+};
 pub use probe_eval::evaluate_probes;
 pub use registry::{SolverId, SolverMeta, all_solvers};
-pub use thermal::{SimFrameSnapshot, ThermalConfig, ThermalResult, solve_coupled_thermal};
+pub use thermal::{
+    SimFrameSnapshot, ThermalConfig, ThermalResult, solve_coupled_thermal,
+    solve_coupled_thermal_with_mna,
+};
 
 use thiserror::Error;
 

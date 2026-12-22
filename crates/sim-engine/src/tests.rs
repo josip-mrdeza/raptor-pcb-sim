@@ -559,6 +559,7 @@ fn test_ir_drop_unassigned_net_zero_never_shorts_across_board() {
         pad_id: Some(1),
         voltage_v: 0.0,
         series_resistance_ohm: 0.0,
+        waveform: pcb_core::LoadWaveform::Constant,
         enabled: true,
     });
     project.boundary_conditions.voltage_sources.push(pcb_core::VoltageSource {
@@ -568,6 +569,7 @@ fn test_ir_drop_unassigned_net_zero_never_shorts_across_board() {
         pad_id: Some(2),
         voltage_v: 30.0,
         series_resistance_ohm: 0.0,
+        waveform: pcb_core::LoadWaveform::Constant,
         enabled: true,
     });
 
@@ -971,6 +973,7 @@ fn test_kcl_current_conservation_along_multisegment_trace() {
         pad_id: Some(1),
         voltage_v: 5.0,
         series_resistance_ohm: 0.0,
+        waveform: LoadWaveform::Constant,
         enabled: true,
     });
     project.boundary_conditions.current_loads.push(CurrentLoad {
@@ -1038,4 +1041,349 @@ fn test_kcl_current_conservation_along_multisegment_trace() {
         (probe_i - target_i).abs() / target_i < 0.05,
         "Current [A] probe mismatch on diagonal trace: expected {target_i:.3} A, got {probe_i:.3} A"
     );
+}
+
+#[test]
+fn test_si_value_parser_comprehensive() {
+    use crate::mna_extract::{SiUnitKind, parse_si_value};
+
+    let approx = |got: Option<f64>, exp: f64, label: &str| {
+        let g = got.unwrap_or_else(|| panic!("failed to parse '{label}'"));
+        let rel = (g - exp).abs() / exp.max(1e-18);
+        assert!(rel < 1e-6, "'{label}': expected {exp:e}, got {g:e}");
+    };
+
+    approx(parse_si_value("10k", SiUnitKind::Ohms), 10e3, "10k");
+    approx(parse_si_value("4k7", SiUnitKind::Ohms), 4.7e3, "4k7");
+    approx(parse_si_value("10mR_1%", SiUnitKind::Ohms), 0.010, "10mR_1%");
+    approx(parse_si_value("1M", SiUnitKind::Ohms), 1e6, "1M");
+    approx(parse_si_value("600R@100MHz", SiUnitKind::Ohms), 600.0, "600R@100MHz");
+    approx(parse_si_value("0R", SiUnitKind::Ohms), 0.0, "0R");
+    approx(parse_si_value("0.1uF_50V", SiUnitKind::Farads), 1e-7, "0.1uF_50V");
+    approx(parse_si_value("470uF_10V", SiUnitKind::Farads), 470e-6, "470uF_10V");
+    approx(parse_si_value("2.2µF", SiUnitKind::Farads), 2.2e-6, "2.2µF");
+    approx(parse_si_value("22pF", SiUnitKind::Farads), 22e-12, "22pF");
+    approx(parse_si_value("10uH_8A", SiUnitKind::Henries), 10e-6, "10uH_8A");
+    approx(parse_si_value("4u7", SiUnitKind::Henries), 4.7e-6, "4u7");
+    approx(parse_si_value("SMBJ33A", SiUnitKind::Volts), 33.0, "SMBJ33A");
+    approx(parse_si_value("5V1", SiUnitKind::Volts), 5.1, "5V1");
+}
+
+fn make_mna_fp(id: u32, reference: &str, value: &str, sym_lib_id: &str) -> pcb_core::Footprint {
+    pcb_core::Footprint {
+        id,
+        uuid: String::new(),
+        reference: reference.into(),
+        value: value.into(),
+        library_id: sym_lib_id.into(),
+        symbol_lib_id: Some(sym_lib_id.into()),
+        layer_name: "F.Cu".into(),
+        pos_mm: [0.0, 0.0],
+        rotation_deg: 0.0,
+        pad_ids: Vec::new(),
+        courtyard_local_mm: None,
+        model_refs: Vec::new(),
+        properties: std::collections::BTreeMap::new(),
+        power_dissipation_w: 0.0,
+        dnp: false,
+        model_source: pcb_core::ModelSource::ProceduralIpc,
+    }
+}
+
+fn make_mna_pad(id: u32, fp_id: u32, num: &str, net_id: u32) -> pcb_core::Pad {
+    pcb_core::Pad {
+        id,
+        footprint_id: fp_id,
+        number: num.into(),
+        kind: pcb_core::PadKind::Smd,
+        shape: pcb_core::PadShape::Rect,
+        pos_mm: [0.0, 0.0],
+        size_mm: [1.0, 1.0],
+        drill_mm: None,
+        rotation_deg: 0.0,
+        layers: vec!["F.Cu".into()],
+        net_id,
+    }
+}
+
+#[test]
+fn test_mna_rc_charging_analytical_accuracy() {
+    use pcb_core::*;
+    let mut proj = PcbProject {
+        name: "rc_test".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "VCAP".into(), hint: NetClassHint::Signal },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "R1", "1k", "Device:R"),
+            make_mna_fp(2, "C1", "10uF", "Device:C"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            make_mna_pad(3, 2, "1", 3),
+            make_mna_pad(4, 2, "2", 1),
+        ],
+        ..Default::default()
+    };
+    proj.footprints[1].properties.insert("ESR".into(), "1mR".into());
+    proj.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "VS".into(),
+        net_id: 2,
+        footprint_id: None,
+        pad_id: None,
+        voltage_v: 10.0,
+        series_resistance_ohm: 0.001,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+
+    let cfg = crate::MnaConfig {
+        start_from_dc_op: false,
+        source_rise_s: 0.0,
+        transient_window_s: Some(0.05), // 5 * tau (tau = 10 ms)
+        total_duration_s: 0.05,
+        max_steps: 1200,
+        ..Default::default()
+    };
+    let res = crate::solve_transient_mna(&proj, &cfg, &CancellationToken::new()).expect("mna rc");
+    assert!(res.converged);
+    let c_pin = res.circuit_ts.pin(2, "1").expect("C1.1 pin");
+    assert!(c_pin.voltage_v.len() > 20, "expected smooth curve points");
+
+    let tau = 1000.0 * 10e-6;
+    let mut max_v_err = 0.0f64;
+    let mut max_i_err = 0.0f64;
+    for &(t, v) in &c_pin.voltage_v {
+        if t < 1e-4 {
+            continue;
+        }
+        let v_exp = 10.0 * (1.0 - (-t / tau).exp());
+        max_v_err = max_v_err.max((v - v_exp).abs() / 10.0);
+    }
+    for &(t, i) in &c_pin.current_a {
+        if t < 1e-4 {
+            continue;
+        }
+        let i_exp = 0.010 * (-t / tau).exp();
+        max_i_err = max_i_err.max((i - i_exp).abs() / 0.010);
+    }
+    assert!(max_v_err < 0.01, "RC voltage error too high: {:.3}%", max_v_err * 100.0);
+    assert!(max_i_err < 0.01, "RC current error too high: {:.3}%", max_i_err * 100.0);
+}
+
+#[test]
+fn test_mna_rl_inrush_analytical_accuracy() {
+    use pcb_core::*;
+    let mut proj = PcbProject {
+        name: "rl_test".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "MID".into(), hint: NetClassHint::Signal },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "R1", "2R", "Device:R"),
+            make_mna_fp(2, "L1", "10mH", "Device:L"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            make_mna_pad(3, 2, "1", 3),
+            make_mna_pad(4, 2, "2", 1),
+        ],
+        ..Default::default()
+    };
+    proj.footprints[1].properties.insert("DCR".into(), "1mR".into());
+    proj.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "VS".into(),
+        net_id: 2,
+        footprint_id: None,
+        pad_id: None,
+        voltage_v: 12.0,
+        series_resistance_ohm: 0.001,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+
+    let cfg = crate::MnaConfig {
+        start_from_dc_op: false,
+        source_rise_s: 0.0,
+        transient_window_s: Some(0.025), // 5 * tau (tau = 5 ms)
+        total_duration_s: 0.025,
+        max_steps: 1200,
+        ..Default::default()
+    };
+    let res = crate::solve_transient_mna(&proj, &cfg, &CancellationToken::new()).expect("mna rl");
+    assert!(res.converged);
+    let l_pin = res.circuit_ts.pin(2, "1").expect("L1.1 pin");
+    let tau = 10e-3 / 2.0;
+    let i_ss = 12.0 / 2.0;
+    let mut max_i_err = 0.0f64;
+    for &(t, i) in &l_pin.current_a {
+        if t < 1e-4 {
+            continue;
+        }
+        let i_exp = i_ss * (1.0 - (-t / tau).exp());
+        max_i_err = max_i_err.max((i - i_exp).abs() / i_ss);
+    }
+    assert!(max_i_err < 0.01, "RL current error too high: {:.3}%", max_i_err * 100.0);
+}
+
+#[test]
+fn test_mna_underdamped_rlc_ringing_accuracy() {
+    use pcb_core::*;
+    let r = 1.0f64;
+    let l = 100e-6f64;
+    let c = 10e-6f64;
+    let v0 = 10.0f64;
+    let mut proj = PcbProject {
+        name: "rlc_ring_test".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "N1".into(), hint: NetClassHint::Signal },
+            Net { id: 4, name: "VC".into(), hint: NetClassHint::Signal },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "R1", "1R", "Device:R"),
+            make_mna_fp(2, "L1", "100uH", "Device:L"),
+            make_mna_fp(3, "C1", "10uF", "Device:C"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            make_mna_pad(3, 2, "1", 3),
+            make_mna_pad(4, 2, "2", 4),
+            make_mna_pad(5, 3, "1", 4),
+            make_mna_pad(6, 3, "2", 1),
+        ],
+        ..Default::default()
+    };
+    proj.footprints[1].properties.insert("DCR".into(), "1mR".into());
+    proj.footprints[2].properties.insert("ESR".into(), "1mR".into());
+    proj.boundary_conditions.voltage_sources.push(VoltageSource {
+        name: "VS".into(),
+        net_id: 2,
+        footprint_id: None,
+        pad_id: None,
+        voltage_v: v0 as f32,
+        series_resistance_ohm: 0.001,
+        waveform: LoadWaveform::Constant,
+        enabled: true,
+    });
+
+    let cfg = crate::MnaConfig {
+        start_from_dc_op: false,
+        source_rise_s: 0.0,
+        transient_window_s: Some(1.0e-3), // 1 ms covers > 5 LC cycles
+        total_duration_s: 1.0e-3,
+        max_steps: 1200,
+        ..Default::default()
+    };
+    let res = crate::solve_transient_mna(&proj, &cfg, &CancellationToken::new()).expect("mna rlc");
+    assert!(res.converged);
+    let c_pin = res.circuit_ts.pin(3, "1").expect("C1.1 pin");
+
+    // Analytical underdamped step response: v_C(t) = V0 * (1 - e^{-αt} (cos(ωd t) + (α/ωd) sin(ωd t)))
+    let alpha = r / (2.0 * l);
+    let w0 = 1.0 / (l * c).sqrt();
+    let wd = (w0 * w0 - alpha * alpha).sqrt();
+    let exp_peak = v0 * (1.0 + (-alpha * std::f64::consts::PI / wd).exp());
+    let got_peak = c_pin
+        .voltage_v
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(0.0f64, f64::max);
+    let peak_rel_err = (got_peak - exp_peak).abs() / exp_peak;
+    assert!(
+        peak_rel_err < 0.02,
+        "RLC overshoot mismatch (Trapezoidal accuracy): expected {exp_peak:.3} V, got {got_peak:.3} V (err={:.2}%)",
+        peak_rel_err * 100.0
+    );
+}
+
+#[test]
+fn test_mna_diode_forward_drop_and_reverse_block() {
+    use pcb_core::*;
+    let mk_diode_proj = |v_in: f32| {
+        let mut p = PcbProject {
+            name: "diode_test".into(),
+            nets: vec![
+                Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+                Net { id: 2, name: "VIN".into(), hint: NetClassHint::Power },
+                Net { id: 3, name: "OUT".into(), hint: NetClassHint::Signal },
+            ],
+            footprints: vec![
+                make_mna_fp(1, "D1", "1N4148", "Device:D"),
+                make_mna_fp(2, "R1", "1k", "Device:R"),
+            ],
+            pads: vec![
+                // KiCad Device:D -> pin 1 = K, pin 2 = A
+                make_mna_pad(1, 1, "1", 3),
+                make_mna_pad(2, 1, "2", 2),
+                make_mna_pad(3, 2, "1", 3),
+                make_mna_pad(4, 2, "2", 1),
+            ],
+            ..Default::default()
+        };
+        p.boundary_conditions.voltage_sources.push(VoltageSource {
+            name: "VS".into(),
+            net_id: 2,
+            footprint_id: None,
+            pad_id: None,
+            voltage_v: v_in,
+            series_resistance_ohm: 0.01,
+            waveform: LoadWaveform::Constant,
+            enabled: true,
+        });
+        p
+    };
+
+    let cfg = crate::MnaConfig {
+        start_from_dc_op: true,
+        transient_window_s: Some(1e-3),
+        total_duration_s: 1e-3,
+        ..Default::default()
+    };
+
+    let fwd = crate::solve_transient_mna(&mk_diode_proj(5.0), &cfg, &CancellationToken::new()).expect("fwd");
+    let v_out_fwd = fwd.net_voltages_v.get(&3).copied().unwrap_or(0.0);
+    assert!(
+        (4.1..=4.55).contains(&v_out_fwd),
+        "expected ~0.55–0.9 V Si diode forward drop, got V_out={v_out_fwd:.3} V"
+    );
+
+    let rev = crate::solve_transient_mna(&mk_diode_proj(-5.0), &cfg, &CancellationToken::new()).expect("rev");
+    let v_out_rev = rev.net_voltages_v.get(&3).copied().unwrap_or(0.0);
+    assert!(
+        v_out_rev.abs() < 0.01,
+        "expected reverse-biased diode to block current, got V_out={v_out_rev:.4} V"
+    );
+}
+
+#[test]
+fn test_mna_demo_buck_board_deduplicated_pin_waveforms() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let cancel = CancellationToken::new();
+    let mut project = kicad_io::parse_kicad_pcb_file(&pcb_path, &cancel).expect("parse demo");
+    if let Some((doc, _)) = kicad_io::discover_and_load_schematics_for_pcb(&pcb_path, &cancel).expect("discover") {
+        kicad_io::merge_schematic_into_pcb(&doc, &mut project);
+    }
+
+    let res = crate::solve_transient_mna(&project, &crate::MnaConfig::default(), &cancel).expect("mna demo");
+    assert!(res.converged, "demo buck board MNA should converge");
+    assert!(!res.circuit_ts.pins.is_empty(), "expected recorded pin waveforms");
+    let l1 = project.footprint_by_ref("L1").expect("L1");
+    let l1_pins = res.circuit_ts.pins_for_footprint(l1.id);
+    assert_eq!(l1_pins.len(), 2, "L1 should have 2 unique logical pins");
+    let c1 = project.footprint_by_ref("C1").expect("C1");
+    let c1_p1 = res.circuit_ts.pin(c1.id, "1").expect("C1.1");
+    assert!(c1_p1.current_a.len() > 10, "expected transient current curve on C1.1");
+    let i_min = c1_p1.current_a.iter().map(|&(_, y)| y).fold(f64::INFINITY, f64::min);
+    let i_max = c1_p1.current_a.iter().map(|&(_, y)| y).fold(f64::NEG_INFINITY, f64::max);
+    assert!(i_max - i_min > 1e-3, "expected non-flat transient current curve on C1.1 ({i_min}..{i_max})");
 }
