@@ -1,0 +1,267 @@
+(kicad_pcb
+  (version 20260101)
+  (generator "pcbnew")
+  (generator_version "10.0")
+  (general
+    (thickness 1.6)
+    (legacy_teardrops no)
+  )
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (2 "In2.Cu" power)
+    (31 "B.Cu" signal)
+    (36 "B.SilkS" user "B.Silkscreen")
+    (37 "F.SilkS" user "F.Silkscreen")
+    (38 "B.Mask" user)
+    (39 "F.Mask" user)
+    (44 "Edge.Cuts" user)
+    (46 "B.CrtYd" user "B.Courtyard")
+    (47 "F.CrtYd" user "F.Courtyard")
+  )
+  (setup
+    (stackup
+      (layer "F.SilkS" (type "Top Silk Screen") (thickness 0.01))
+      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.21) (material "FR4") (epsilon_r 4.4))
+      (layer "In1.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 2" (type "core") (thickness 1.04) (material "FR4") (epsilon_r 4.4))
+      (layer "In2.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.21) (material "FR4") (epsilon_r 4.4))
+      (layer "B.Cu" (type "copper") (thickness 0.035))
+      (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))
+      (layer "B.SilkS" (type "Bottom Silk Screen") (thickness 0.01))
+    )
+  )
+  (net 0 "")
+  (net 1 "GND")
+  (net 2 "+24V")
+  (net 3 "SW")
+  (net 4 "+5V")
+  (net 5 "GATE_H")
+  (net 6 "GATE_L")
+  (net 7 "FB")
+  (net 8 "LED_A")
+
+  (gr_rect (start 0 0) (end 60 40) (stroke (width 0.15) (type solid)) (fill none) (layer "Edge.Cuts"))
+
+  ;; J1: Input 24V / GND screw terminal
+  (footprint "TerminalBlock_Phoenix:TerminalBlock_MKDS_1x02_P5.08mm"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000001")
+    (at 6 20 0)
+    (property "Reference" "J1" (at 0 -4.5 0) (layer "F.SilkS"))
+    (property "Value" "VIN_24V" (at 0 4.5 0) (layer "F.Fab"))
+    (fp_rect (start -3 -5.5) (end 3 5.5) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at 0 -2.54) (size 2.8 2.8) (drill 1.3) (layers "*.Cu" "*.Mask") (net 2 "+24V"))
+    (pad "2" thru_hole circle (at 0 2.54) (size 2.8 2.8) (drill 1.3) (layers "*.Cu" "*.Mask") (net 1 "GND"))
+  )
+
+  ;; Q1: High-side MOSFET (deliberate primary hotspot)
+  (footprint "Package_TO_SOT_SMD:TO-252-2"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000002")
+    (at 18 14 0)
+    (property "Reference" "Q1" (at 0 -4.5 0) (layer "F.SilkS"))
+    (property "Value" "IRFR3710Z" (at 0 4.5 0) (layer "F.Fab"))
+    (property "Sim.PowerW" "1.65W" (at 0 0 0) (layer "F.Fab"))
+    (fp_rect (start -3.8 -3.6) (end 3.8 3.6) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -2.28 2.8) (size 1.6 1.8) (layers "F.Cu" "F.Mask") (net 5 "GATE_H"))
+    (pad "2" smd rect (at 0 -1.2) (size 5.2 4.6) (layers "F.Cu" "F.Mask") (net 2 "+24V"))
+    (pad "3" smd rect (at 2.28 2.8) (size 1.6 1.8) (layers "F.Cu" "F.Mask") (net 3 "SW"))
+  )
+
+  ;; Q2: Low-side synchronous MOSFET
+  (footprint "Package_TO_SOT_SMD:TO-252-2"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000003")
+    (at 18 26 180)
+    (property "Reference" "Q2" (at 0 -4.5 0) (layer "F.SilkS"))
+    (property "Value" "IRFR3710Z" (at 0 4.5 0) (layer "F.Fab"))
+    (property "Sim.PowerW" "0.95W" (at 0 0 0) (layer "F.Fab"))
+    (fp_rect (start -3.8 -3.6) (end 3.8 3.6) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -2.28 2.8) (size 1.6 1.8) (layers "F.Cu" "F.Mask") (net 6 "GATE_L"))
+    (pad "2" smd rect (at 0 -1.2) (size 5.2 4.6) (layers "F.Cu" "F.Mask") (net 3 "SW"))
+    (pad "3" smd rect (at 2.28 2.8) (size 1.6 1.8) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+  )
+
+  ;; L1: Power inductor 10uH
+  (footprint "Inductor_SMD:L_12x12mm_H8mm"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000004")
+    (at 33 20 0)
+    (property "Reference" "L1" (at 0 -7 0) (layer "F.SilkS"))
+    (property "Value" "10uH_8A" (at 0 7 0) (layer "F.Fab"))
+    (property "Sim.PowerW" "0.75W" (at 0 0 0) (layer "F.Fab"))
+    (fp_rect (start -6.5 -6.5) (end 6.5 6.5) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -4.8 0) (size 3.2 5.4) (layers "F.Cu" "F.Mask") (net 3 "SW"))
+    (pad "2" smd rect (at 4.8 0) (size 3.2 5.4) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+  )
+
+  ;; R1: Current sense shunt resistor
+  (footprint "Resistor_SMD:R_2512_6332Metric"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000005")
+    (at 45 20 0)
+    (property "Reference" "R1" (at 0 -2.8 0) (layer "F.SilkS"))
+    (property "Value" "10mR" (at 0 2.8 0) (layer "F.Fab"))
+    (property "Sim.PowerW" "0.18W" (at 0 0 0) (layer "F.Fab"))
+    (fp_rect (start -3.8 -2.1) (end 3.8 2.1) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -2.8 0) (size 1.6 3.2) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+    (pad "2" smd rect (at 2.8 0) (size 1.6 3.2) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+  )
+
+  ;; C1: Input bulk capacitor
+  (footprint "Capacitor_SMD:CP_Elec_8x10.2"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000006")
+    (at 12 8 0)
+    (property "Reference" "C1" (at 0 -5 0) (layer "F.SilkS"))
+    (property "Value" "100uF_35V" (at 0 5 0) (layer "F.Fab"))
+    (fp_rect (start -4.5 -4.5) (end 4.5 4.5) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -3.0 0) (size 2.0 2.2) (layers "F.Cu" "F.Mask") (net 2 "+24V"))
+    (pad "2" smd rect (at 3.0 0) (size 2.0 2.2) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+  )
+
+  ;; C2: Output bulk capacitor
+  (footprint "Capacitor_SMD:CP_Elec_8x10.2"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000007")
+    (at 45 10 0)
+    (property "Reference" "C2" (at 0 -5 0) (layer "F.SilkS"))
+    (property "Value" "470uF_10V" (at 0 5 0) (layer "F.Fab"))
+    (fp_rect (start -4.5 -4.5) (end 4.5 4.5) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -3.0 0) (size 2.0 2.2) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+    (pad "2" smd rect (at 3.0 0) (size 2.0 2.2) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+  )
+
+  ;; U1: Synchronous buck controller QFN-16
+  (footprint "Package_DFN_QFN:QFN-16-1EP_4x4mm_P0.65mm"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000008")
+    (at 28 33 0)
+    (property "Reference" "U1" (at 0 -3.4 0) (layer "F.SilkS"))
+    (property "Value" "TPS51125" (at 0 3.4 0) (layer "F.Fab"))
+    (property "Sim.PowerW" "0.28W" (at 0 0 0) (layer "F.Fab"))
+    (fp_rect (start -2.8 -2.8) (end 2.8 2.8) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -2.0 -0.975) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 5 "GATE_H"))
+    (pad "2" smd rect (at -2.0 -0.325) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 6 "GATE_L"))
+    (pad "3" smd rect (at -2.0 0.325) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 2 "+24V"))
+    (pad "4" smd rect (at -2.0 0.975) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+    (pad "5" smd rect (at 2.0 -0.975) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 7 "FB"))
+    (pad "6" smd rect (at 2.0 0.975) (size 0.8 0.35) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+    (pad "17" smd rect (at 0 0) (size 2.1 2.1) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+  )
+
+  ;; R2 & D1: Output status LED
+  (footprint "Resistor_SMD:R_0805_2012Metric"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000009")
+    (at 45 31 0)
+    (property "Reference" "R2" (at 0 -1.8 0) (layer "F.SilkS"))
+    (property "Value" "1k" (at 0 1.8 0) (layer "F.Fab"))
+    (fp_rect (start -1.6 -1.0) (end 1.6 1.0) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -0.95 0) (size 0.9 1.2) (layers "F.Cu" "F.Mask") (net 4 "+5V"))
+    (pad "2" smd rect (at 0.95 0) (size 0.9 1.2) (layers "F.Cu" "F.Mask") (net 8 "LED_A"))
+  )
+
+  (footprint "LED_SMD:LED_0805_2012Metric"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000010")
+    (at 50 31 0)
+    (property "Reference" "D1" (at 0 -1.8 0) (layer "F.SilkS"))
+    (property "Value" "PWR_OK" (at 0 1.8 0) (layer "F.Fab"))
+    (fp_rect (start -1.6 -1.0) (end 1.6 1.0) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -0.95 0) (size 0.9 1.2) (layers "F.Cu" "F.Mask") (net 8 "LED_A"))
+    (pad "2" smd rect (at 0.95 0) (size 0.9 1.2) (layers "F.Cu" "F.Mask") (net 1 "GND"))
+  )
+
+  ;; J2: Output +5V / GND screw terminal
+  (footprint "TerminalBlock_Phoenix:TerminalBlock_MKDS_1x02_P5.08mm"
+    (layer "F.Cu")
+    (uuid "10000000-0000-0000-0000-000000000011")
+    (at 54 20 0)
+    (property "Reference" "J2" (at 0 -4.5 0) (layer "F.SilkS"))
+    (property "Value" "VOUT_5V" (at 0 4.5 0) (layer "F.Fab"))
+    (fp_rect (start -3 -5.5) (end 3 5.5) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at 0 -2.54) (size 2.8 2.8) (drill 1.3) (layers "*.Cu" "*.Mask") (net 4 "+5V"))
+    (pad "2" thru_hole circle (at 0 2.54) (size 2.8 2.8) (drill 1.3) (layers "*.Cu" "*.Mask") (net 1 "GND"))
+  )
+
+  ;; Corner mounting holes H1-H4
+  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 3.5 3.5 0) (property "Reference" "H1") (property "Value" "M3")
+    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 56.5 3.5 0) (property "Reference" "H2") (property "Value" "M3")
+    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 56.5 36.5 0) (property "Reference" "H3") (property "Value" "M3")
+    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 3.5 36.5 0) (property "Reference" "H4") (property "Value" "M3")
+    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+
+  ;; Wide +24V input traces
+  (segment (start 6 17.46) (end 12 12.8) (width 2.2) (layer "F.Cu") (net 2))
+  (segment (start 12 12.8) (end 18 12.8) (width 2.2) (layer "F.Cu") (net 2))
+  (segment (start 9 8) (end 12 12.8) (width 1.4) (layer "F.Cu") (net 2))
+
+  ;; Switch node wide trace
+  (segment (start 20.28 16.8) (end 24.0 16.8) (width 2.0) (layer "F.Cu") (net 3))
+  (segment (start 24.0 16.8) (end 24.0 20.0) (width 2.0) (layer "F.Cu") (net 3))
+  (segment (start 24.0 20.0) (end 28.2 20.0) (width 2.0) (layer "F.Cu") (net 3))
+  (segment (start 18.0 27.2) (end 24.0 27.2) (width 2.0) (layer "F.Cu") (net 3))
+  (segment (start 24.0 27.2) (end 24.0 20.0) (width 2.0) (layer "F.Cu") (net 3))
+
+  ;; DELIBERATE NARROW BOTTLENECK TRACE on +5V (0.35mm width) -> creates strong IR drop & current crowding hotpath!
+  (segment (start 37.8 20.0) (end 42.2 20.0) (width 0.35) (layer "F.Cu") (net 4))
+  (segment (start 42.2 20.0) (end 47.8 20.0) (width 0.35) (layer "F.Cu") (net 4))
+  (segment (start 47.8 20.0) (end 51.0 20.0) (width 0.35) (layer "F.Cu") (net 4))
+  (segment (start 51.0 20.0) (end 54.0 17.46) (width 1.6) (layer "F.Cu") (net 4))
+  (segment (start 42.0 10.0) (end 42.2 20.0) (width 1.0) (layer "F.Cu") (net 4))
+  (segment (start 44.05 31.0) (end 47.8 20.0) (width 0.4) (layer "F.Cu") (net 4))
+
+  ;; Gate & LED signal traces
+  (segment (start 26.0 32.025) (end 15.72 32.025) (width 0.3) (layer "F.Cu") (net 5))
+  (segment (start 15.72 32.025) (end 15.72 16.8) (width 0.3) (layer "F.Cu") (net 5))
+  (segment (start 26.0 32.675) (end 20.28 32.675) (width 0.3) (layer "F.Cu") (net 6))
+  (segment (start 20.28 32.675) (end 20.28 23.2) (width 0.3) (layer "F.Cu") (net 6))
+  (segment (start 45.95 31.0) (end 49.05 31.0) (width 0.3) (layer "F.Cu") (net 8))
+
+  ;; GND routing + return paths
+  (segment (start 6 22.54) (end 15.72 23.2) (width 2.0) (layer "F.Cu") (net 1))
+  (segment (start 15.72 23.2) (end 15.0 8.0) (width 1.0) (layer "F.Cu") (net 1))
+  (segment (start 48.0 10.0) (end 54.0 22.54) (width 1.0) (layer "F.Cu") (net 1))
+  (segment (start 50.95 31.0) (end 54.0 22.54) (width 0.5) (layer "F.Cu") (net 1))
+
+  ;; Thermal via farm under Q1 (+24V) & GND stitching vias
+  (via (at 16.8 11.8) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 18.0 11.8) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 19.2 11.8) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 16.8 13.0) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 18.0 13.0) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 19.2 13.0) (size 0.65) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2))
+
+  (via (at 8.5 22.54) (size 0.7) (drill 0.35) (layers "F.Cu" "B.Cu") (net 1))
+  (via (at 15.72 21.5) (size 0.7) (drill 0.35) (layers "F.Cu" "B.Cu") (net 1))
+  (via (at 28.0 33.0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+  (via (at 51.5 22.54) (size 0.7) (drill 0.35) (layers "F.Cu" "B.Cu") (net 1))
+  (via (at 48.0 12.0) (size 0.7) (drill 0.35) (layers "F.Cu" "B.Cu") (net 1))
+
+  ;; Inner GND plane (In1.Cu)
+  (zone (net 1) (net_name "GND") (layer "In1.Cu")
+    (polygon (pts (xy 2 2) (xy 58 2) (xy 58 38) (xy 2 38)))
+    (filled_polygon (layer "In1.Cu") (pts (xy 2 2) (xy 58 2) (xy 58 38) (xy 2 38)))
+  )
+
+  ;; Inner +24V power island (In2.Cu)
+  (zone (net 2) (net_name "+24V") (layer "In2.Cu")
+    (polygon (pts (xy 4 6) (xy 24 6) (xy 24 19) (xy 4 19)))
+    (filled_polygon (layer "In2.Cu") (pts (xy 4 6) (xy 24 6) (xy 24 19) (xy 4 19)))
+  )
+
+  ;; Backside GND pour strip (B.Cu)
+  (zone (net 1) (net_name "GND") (layer "B.Cu")
+    (polygon (pts (xy 4 21) (xy 56 21) (xy 56 36) (xy 4 36)))
+    (filled_polygon (layer "B.Cu") (pts (xy 4 21) (xy 56 21) (xy 56 36) (xy 4 36)))
+  )
+)
