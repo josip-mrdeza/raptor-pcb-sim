@@ -32,7 +32,7 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 ### `pcb-mesh3d` — Authentic KiCad 3D Assembly & Zero-Clipping Geometry (`feat/pcb-mesh3d`)
 - Extrudes FR-4 dielectric substrate (`earcutr` with real NPTH mounting-hole cutouts & bore walls), per-zone toggleable copper pours/planes, watertight outward-normal stadium traces and `TraceArc`s (strict Z-tiering + micro stagger to prevent z-fighting), rotated/rounded/oval pads, and 24-segment annular plated vias with dark drill bore caps.
 - 3-tier parallel (`rayon`) component assembly with GPU instancing deduplication: (1) embedded `kicad-embed://`, explicit `model_refs`, or auto-resolved official KiCad `.3dshapes` / `.pretty/*.kicad_mod` (full recursive-descent VRML 2.0 `.wrl` parser with `DEF`/`USE` materials, order-independent `Shape`, `Transform` hierarchy, `earcutr` polygons, `creaseAngle` smooth normals, plus `.glb`/`.gltf`/`.obj`/`.stl`); (2) parametric IPC-7351 procedural packages; (3) courtyard proxy fallback. Syncs resolved `ModelSource` (`[KiCad 3D]` / `[Embedded]` / `[IPC-3D]`) back to Explorer badges.
-- AABB BVH ray picker (`BvhPicker`) with semantic priority ordering for component/via/pad/trace/arc/zone selection cycling.
+- AABB BVH ray picker (`BvhPicker`) with exact even-odd polygon testing for copper zones (`ZonePickShape`/`point_in_polygon`, handling KiCad fractured keyhole cutouts and preferring smaller pours over enclosing planes), tight `0.35 mm` same-face priority tie window, and semantic ordering for component/via/pad/trace/arc/zone selection.
 
 ### `sim-engine` — Compute Backend & High-Res Multiphysics Grid (`feat/sim-engine`)
 - Portable `ComputeContext` wrapping a headless `wgpu` WGSL compute device (DX12/Vulkan/Metal) with automatic multithreaded `rayon` CPU fallback and a feature-gated `cuda` stub (`--features cuda`) for Phase 3.
@@ -44,7 +44,7 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 
 ### `raptor-app` — Theme Engine & 4× MSAA 3D PBR Viewport (`feat/raptor-app`)
 - Live Material Design 3 Dark theme engine (`apply_theme`) driven by editable hex tokens in `UiColorSchema` — updates surfaces, purple accents, borders, text, layer colors, and probe palettes immediately without restarting.
-- Custom offscreen **4× MSAA** Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with two-sided normal shading, 3-point studio lighting, instanced authentic KiCad 3D component meshes, automatic Board Ghost Mode, Y-aligned dilated `Rgba8Unorm` colormapped heatmap overlays, selection bounding highlights, thin annular 3D probe rings with beacon pins, and 3D voltage/current terminal markers.
+- Custom offscreen **4× MSAA** Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with two-sided normal shading, 3-point studio lighting, instanced authentic KiCad 3D component meshes, automatic Board Ghost Mode, Y-aligned dilated `Rgba8Unorm` colormapped heatmap overlays, exact-geometry pour/component/substrate selection highlighting (with translucent-pass AABB highlights limited to small elements like pads/traces/vias), visibility-aware picking, `Esc` deselection, thin annular 3D probe rings with beacon pins, and 3D voltage/current terminal markers.
 - Right-handed Z-up `OrbitCamera` with `Top`/`Bottom`/`Iso`/`Front`/focus presets and NDC-exact ray casting for BVH picking.
 
 ### `raptor-app` — Desktop Workspace, Graphs & Editable JSON Presets (`feat/raptor-app`)
@@ -110,8 +110,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 .\target\release\raptor-app.exe --smoke-test
 ```
 
-### Verified Status (`feat/kicad-3d-sim-sources`)
-- **Automated Tests:** `25/25` passing (`pcb-core`: 6, `kicad-io`: 5, `pcb-mesh3d`: 4 including authentic KiCad `.wrl` loading & outward `F.Cu` normals, `sim-engine`: 10 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, radius probe isolation, and mid-solve cancellation).
+### Verified Status (`fix/zone-selection-and-overlay`)
+- **Automated Tests:** `26/26` passing (`pcb-core`: 6, `kicad-io`: 5, `pcb-mesh3d`: 5 including authentic KiCad `.wrl` loading, outward `F.Cu` normals, and cutout/overlap-aware zone picking, `sim-engine`: 10 including analytical IR drop `< 1.5%`, analytical implicit thermal cooling `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, high-res return-pin ground bounce, radius probe isolation, and mid-solve cancellation).
 - **Clippy:** Zero warnings with `--all-targets -- -D warnings`.
 - **Release Smoke Test:** Passes end-to-end on `NVIDIA GeForce RTX 4050 Laptop GPU (Vulkan)` — loads KiCad 10 demo PCB + schematic (5 merged symbols), assembles 9 layer meshes + **11/11 authentic KiCad 3D** component instances, auto-detects **3 GND/power rails**, **2 connectors**, and **3 pours/planes**, runs high-res **`300×200×4` (`0.20 mm`)** coupled electro-thermal solve (`gpu=true`, `T=25.0..57.6 °C`, `max_drop=9.1 mV`, 4 frames streamed), and verifies editable JSON color/preset roundtrip.
 - **Architecture Reference:** See [docs/architecture.md](docs/architecture.md) for coordinate conventions, KiCad 10 `embedded_files` decoding, WGSL/CPU parity design, and Phase 2–3 extension points.
