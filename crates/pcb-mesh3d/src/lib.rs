@@ -13,7 +13,7 @@ mod tests;
 
 pub use assembly::{AssemblyOptions, assemble_scene};
 pub use board_builder::build_board_meshes;
-pub use picking::{Aabb, BvhPicker, PickHit};
+pub use picking::{Aabb, BvhPicker, PickHit, ZonePickShape, point_in_polygon};
 pub use procedural_ipc::generate_ipc_package_mesh;
 pub use types::{AssembledScene, LayerMesh, MeshData, ModelInstance, Vertex};
 pub use vrml_parser::parse_vrml_bytes;

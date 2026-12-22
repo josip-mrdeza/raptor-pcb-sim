@@ -536,7 +536,9 @@ impl CallbackTrait for PcbViewportCallback {
                        tint: [f32; 4],
                        desat: f32,
                        alpha_mul: f32,
-                       unlit: bool| {
+                       unlit: bool,
+                       highlight_mix: f32,
+                       force_transparent: bool| {
             let uni = PbrUniform {
                 view_proj: vp.to_cols_array_2d(),
                 eye_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -545,7 +547,7 @@ impl CallbackTrait for PcbViewportCallback {
                 bg_bottom: bg_bot,
                 model: model.to_cols_array_2d(),
                 tint,
-                params: [desat, alpha_mul, if unlit { 1.0 } else { 0.0 }, 0.0],
+                params: [desat, alpha_mul, if unlit { 1.0 } else { 0.0 }, highlight_mix],
             };
             let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("draw_u"),
@@ -566,7 +568,7 @@ impl CallbackTrait for PcbViewportCallback {
                 index_count,
                 _uniform_buf: ub,
                 bg,
-                transparent: alpha_mul < 0.99 || tint[3] < 0.99,
+                transparent: force_transparent || alpha_mul < 0.99 || tint[3] < 0.99,
             }
         };
 
@@ -582,35 +584,76 @@ impl CallbackTrait for PcbViewportCallback {
             }
             let is_zone_sel = lm.zone_id.is_some()
                 && self.selected == lm.zone_id.map(ElementId::Zone);
-            let tint = if is_zone_sel {
-                [
-                    0.55 + accent[0] * 0.55,
-                    0.55 + accent[1] * 0.55,
-                    0.55 + accent[2] * 0.55,
+            let is_sub_sel = lm.is_substrate && self.selected == Some(ElementId::BoardSubstrate);
+
+            if is_zone_sel {
+                draws.push(mk_draw(
+                    &lm.mesh.vb,
+                    &lm.mesh.ib,
+                    lm.mesh.index_count,
+                    Mat4::IDENTITY,
+                    [accent[0], accent[1], accent[2], 1.0],
+                    0.0,
                     1.0,
-                ]
+                    false,
+                    0.55,
+                    false,
+                ));
+                if self.heatmap.is_some() {
+                    let z_lift = if lm.layer_name == "B.Cu" {
+                        -0.028
+                    } else if lm.layer_name == "F.Cu" {
+                        0.028
+                    } else {
+                        0.012
+                    };
+                    draws.push(mk_draw(
+                        &lm.mesh.vb,
+                        &lm.mesh.ib,
+                        lm.mesh.index_count,
+                        Mat4::from_translation(Vec3::new(0.0, 0.0, z_lift)),
+                        [accent[0], accent[1], accent[2], 0.14],
+                        0.0,
+                        1.0,
+                        true,
+                        1.0,
+                        true,
+                    ));
+                }
+            } else if is_sub_sel {
+                draws.push(mk_draw(
+                    &lm.mesh.vb,
+                    &lm.mesh.ib,
+                    lm.mesh.index_count,
+                    Mat4::IDENTITY,
+                    [accent[0], accent[1], accent[2], 1.0],
+                    0.0,
+                    1.0,
+                    false,
+                    0.18,
+                    false,
+                ));
             } else {
-                [1.0, 1.0, 1.0, 1.0]
-            };
-            let alpha = if is_zone_sel {
-                1.0
-            } else if lm.is_substrate && self.ghost_mode {
-                ghost_alpha * 0.85
-            } else if self.ghost_mode {
-                ghost_alpha
-            } else {
-                1.0
-            };
-            draws.push(mk_draw(
-                &lm.mesh.vb,
-                &lm.mesh.ib,
-                lm.mesh.index_count,
-                Mat4::IDENTITY,
-                tint,
-                if is_zone_sel { 0.0 } else { ghost_desat },
-                alpha,
-                false,
-            ));
+                let alpha = if lm.is_substrate && self.ghost_mode {
+                    ghost_alpha * 0.85
+                } else if self.ghost_mode {
+                    ghost_alpha
+                } else {
+                    1.0
+                };
+                draws.push(mk_draw(
+                    &lm.mesh.vb,
+                    &lm.mesh.ib,
+                    lm.mesh.index_count,
+                    Mat4::IDENTITY,
+                    [1.0, 1.0, 1.0, 1.0],
+                    ghost_desat,
+                    alpha,
+                    false,
+                    0.0,
+                    false,
+                ));
+            }
         }
 
         // Instanced 3D components (real KiCad VRML models or IPC fallback)
@@ -623,42 +666,68 @@ impl CallbackTrait for PcbViewportCallback {
                     continue;
                 };
                 let is_sel = self.selected == Some(inst.element_id);
-                let tint = if is_sel {
-                    [
-                        inst.tint[0] * 0.45 + accent[0] * 0.75,
-                        inst.tint[1] * 0.45 + accent[1] * 0.75,
-                        inst.tint[2] * 0.45 + accent[2] * 0.75,
+                if is_sel {
+                    draws.push(mk_draw(
+                        &gm.vb,
+                        &gm.ib,
+                        gm.index_count,
+                        inst.transform,
+                        [accent[0], accent[1], accent[2], 1.0],
+                        0.0,
                         1.0,
-                    ]
+                        false,
+                        0.45,
+                        false,
+                    ));
                 } else {
-                    inst.tint
-                };
-                draws.push(mk_draw(
-                    &gm.vb,
-                    &gm.ib,
-                    gm.index_count,
-                    inst.transform,
-                    tint,
-                    if is_sel { 0.0 } else { ghost_desat },
-                    if is_sel { 1.0 } else { ghost_alpha },
-                    false,
-                ));
+                    draws.push(mk_draw(
+                        &gm.vb,
+                        &gm.ib,
+                        gm.index_count,
+                        inst.transform,
+                        inst.tint,
+                        ghost_desat,
+                        ghost_alpha,
+                        false,
+                        0.0,
+                        false,
+                    ));
+                }
             }
         }
 
         // Translucent overlay meshes: selection highlight, probe rings, source markers, axes
-        let mut temp_meshes: Vec<(GpuMesh, Mat4, [f32; 4], f32, bool)> = Vec::new();
+        struct TempDraw {
+            mesh: GpuMesh,
+            xform: Mat4,
+            tint: [f32; 4],
+            alpha: f32,
+            unlit: bool,
+            force_transparent: bool,
+        }
+        let mut temp_meshes: Vec<TempDraw> = Vec::new();
         if let Some(sel_id) = self.selected
+            && matches!(
+                sel_id,
+                ElementId::Pad(_) | ElementId::Segment(_) | ElementId::Arc(_) | ElementId::Via(_)
+            )
             && let Some((_, mn, mx)) = self.scene.element_bounds.iter().find(|(id, _, _)| *id == sel_id)
         {
             let mut m = MeshData::default();
-            let pad = 0.20f32;
+            let pad = 0.08f32;
             m.push_box(
                 [mn[0] - pad, mn[1] - pad, mn[2] - pad],
                 [mx[0] + pad, mx[1] + pad, mx[2] + pad],
-                [accent[0], accent[1], accent[2], 0.24],
+                [accent[0], accent[1], accent[2], 0.26],
             );
-            temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
+            temp_meshes.push(TempDraw {
+                mesh: upload_mesh(device, &m),
+                xform: Mat4::IDENTITY,
+                tint: [1.0; 4],
+                alpha: 1.0,
+                unlit: true,
+                force_transparent: true,
+            });
         }
 
         // Probes rendered as crisp thin annular rings + faint center fill + tall slender beacon pin
@@ -689,7 +758,14 @@ impl CallbackTrait for PcbViewportCallback {
                         m.push_cylinder(px, py, pz - 0.3, pz + 3.8, (r * 0.07).clamp(0.10, 0.24), 12, pin_col);
                     }
                 }
-                temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
+                temp_meshes.push(TempDraw {
+                    mesh: upload_mesh(device, &m),
+                    xform: Mat4::IDENTITY,
+                    tint: [1.0; 4],
+                    alpha: 1.0,
+                    unlit: true,
+                    force_transparent: true,
+                });
             }
         }
 
@@ -714,7 +790,14 @@ impl CallbackTrait for PcbViewportCallback {
                     m.push_cylinder(px, py, z_base, cap_z, 0.13, 12, ring_col);
                     m.push_cylinder(px, py, cap_z, cap_z + 0.45, 0.38, 16, ring_col);
                 }
-                temp_meshes.push((upload_mesh(device, &m), Mat4::IDENTITY, [1.0; 4], 1.0, true));
+                temp_meshes.push(TempDraw {
+                    mesh: upload_mesh(device, &m),
+                    xform: Mat4::IDENTITY,
+                    tint: [1.0; 4],
+                    alpha: 1.0,
+                    unlit: true,
+                    force_transparent: true,
+                });
             }
         }
 
@@ -722,14 +805,32 @@ impl CallbackTrait for PcbViewportCallback {
         {
             let mut axes = MeshData::default();
             let o = Vec3::new(self.scene.board_min_mm[0] - 2.0, self.scene.board_min_mm[1] - 2.0, 0.1);
-            axes.push_box([o.x, o.y - 0.12, o.z], [o.x + 8.0, o.y + 0.12, o.z + 0.2], [0.95, 0.3, 0.3, 0.9]);
-            axes.push_box([o.x - 0.12, o.y, o.z], [o.x + 0.12, o.y + 8.0, o.z + 0.2], [0.3, 0.9, 0.45, 0.9]);
-            axes.push_box([o.x - 0.12, o.y - 0.12, o.z], [o.x + 0.12, o.y + 0.12, o.z + 8.0], [0.35, 0.58, 0.98, 0.9]);
-            temp_meshes.push((upload_mesh(device, &axes), Mat4::IDENTITY, [1.0; 4], 1.0, true));
+            axes.push_box([o.x, o.y - 0.12, o.z], [o.x + 8.0, o.y + 0.12, o.z + 0.2], [0.95, 0.3, 0.3, 1.0]);
+            axes.push_box([o.x - 0.12, o.y, o.z], [o.x + 0.12, o.y + 8.0, o.z + 0.2], [0.3, 0.9, 0.45, 1.0]);
+            axes.push_box([o.x - 0.12, o.y - 0.12, o.z], [o.x + 0.12, o.y + 0.12, o.z + 8.0], [0.35, 0.58, 0.98, 1.0]);
+            temp_meshes.push(TempDraw {
+                mesh: upload_mesh(device, &axes),
+                xform: Mat4::IDENTITY,
+                tint: [1.0; 4],
+                alpha: 1.0,
+                unlit: true,
+                force_transparent: false,
+            });
         }
 
-        for (gm, xform, tint, alpha, unlit) in &temp_meshes {
-            draws.push(mk_draw(&gm.vb, &gm.ib, gm.index_count, *xform, *tint, 0.0, *alpha, *unlit));
+        for td in &temp_meshes {
+            draws.push(mk_draw(
+                &td.mesh.vb,
+                &td.mesh.ib,
+                td.mesh.index_count,
+                td.xform,
+                td.tint,
+                0.0,
+                td.alpha,
+                td.unlit,
+                0.0,
+                td.force_transparent,
+            ));
         }
 
         // Optional heatmap quad (uses exact hm.z_mm without double offset)

@@ -1,5 +1,5 @@
 use crate::board_builder::build_board_meshes;
-use crate::picking::BvhPicker;
+use crate::picking::{BvhPicker, ZonePickShape};
 use crate::procedural_ipc::generate_ipc_package_mesh;
 use crate::types::{AssembledScene, MeshData, ModelInstance, Vertex};
 use crate::vrml_parser::parse_vrml_bytes;
@@ -112,7 +112,28 @@ pub fn assemble_scene(
         });
     }
 
-    let picker = BvhPicker::build(pick_bounds.clone());
+    let mut zone_shapes: HashMap<u32, ZonePickShape> = HashMap::new();
+    for zone in &project.zones {
+        if zone.is_keepout {
+            continue;
+        }
+        let polygons = if !zone.filled_polygons.is_empty() {
+            zone.filled_polygons.clone()
+        } else if zone.outline.len() >= 3 {
+            vec![zone.outline.clone()]
+        } else {
+            continue;
+        };
+        zone_shapes.insert(
+            zone.id,
+            ZonePickShape {
+                polygons,
+                area_mm2: zone.area_mm2(),
+            },
+        );
+    }
+
+    let picker = BvhPicker::build_with_zones(pick_bounds.clone(), zone_shapes);
 
     Ok(AssembledScene {
         layer_meshes,

@@ -611,6 +611,62 @@ impl RaptorApp {
         self.status_msg = format!("Attached current {kind} ({current_a:.2} A).");
     }
 
+    fn is_element_pickable(&self, id: ElementId) -> bool {
+        match id {
+            ElementId::Zone(zid) => {
+                if self.hidden_zones.contains(&zid) {
+                    return false;
+                }
+                self.project
+                    .as_ref()
+                    .and_then(|p| p.zones.iter().find(|z| z.id == zid))
+                    .is_none_or(|z| !self.hidden_layers.contains(&z.layer_name))
+            }
+            ElementId::Footprint(fid) => {
+                if !self.prefs.visual_settings.show_components {
+                    return false;
+                }
+                self.project
+                    .as_ref()
+                    .and_then(|p| p.footprints.iter().find(|f| f.id == fid))
+                    .is_none_or(|f| !self.hidden_layers.contains(&f.layer_name))
+            }
+            ElementId::Segment(sid) => self
+                .project
+                .as_ref()
+                .and_then(|p| p.segments.iter().find(|s| s.id == sid))
+                .is_none_or(|s| !self.hidden_layers.contains(&s.layer_name)),
+            ElementId::Arc(aid) => self
+                .project
+                .as_ref()
+                .and_then(|p| p.arcs.iter().find(|a| a.id == aid))
+                .is_none_or(|a| !self.hidden_layers.contains(&a.layer_name)),
+            ElementId::Pad(pid) => {
+                let Some(proj) = &self.project else {
+                    return true;
+                };
+                let Some(pad) = proj.pads.iter().find(|p| p.id == pid) else {
+                    return true;
+                };
+                if pad.layers.iter().any(|l| l == "*.Cu") || pad.kind == pcb_core::PadKind::ThruHole
+                {
+                    proj.stackup
+                        .copper_layers()
+                        .iter()
+                        .any(|l| !self.hidden_layers.contains(&l.name))
+                } else {
+                    pad.layers
+                        .iter()
+                        .filter(|l| l.ends_with(".Cu"))
+                        .any(|l| !self.hidden_layers.contains(l))
+                }
+            }
+            ElementId::Via(_) => !self.hidden_layers.contains("Vias"),
+            ElementId::BoardSubstrate => !self.hidden_layers.contains("Substrate"),
+            ElementId::Probe(_) => self.prefs.visual_settings.show_probes,
+        }
+    }
+
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -673,7 +729,7 @@ impl RaptorApp {
                 }
             } else {
                 let hits = self.scene.picker.pick_ray(orig, dir);
-                if let Some(first) = hits.first() {
+                if let Some(first) = hits.into_iter().find(|h| self.is_element_pickable(h.element_id)) {
                     self.selected = Some(first.element_id);
                     self.right_tab = RightTab::Inspector;
                 } else {
@@ -811,6 +867,8 @@ impl eframe::App for RaptorApp {
                 self.probe_place_mode = false;
             } else if self.jobs.is_busy() {
                 self.jobs.cancel_active();
+            } else {
+                self.selected = None;
             }
         }
 

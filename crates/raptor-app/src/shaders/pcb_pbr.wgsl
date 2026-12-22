@@ -6,7 +6,7 @@ struct CameraUniform {
     bg_bottom: vec4<f32>,
     model: mat4x4<f32>,
     tint: vec4<f32>,
-    params: vec4<f32>, // x = ghost_desat (0..1), y = alpha_mul, z = is_unlit, w = 0
+    params: vec4<f32>, // x = ghost_desat (0..1), y = alpha_mul, z = is_unlit, w = highlight_mix (0..1)
 };
 
 @group(0) @binding(0) var<uniform> u: CameraUniform;
@@ -30,7 +30,11 @@ fn vs_main(inp: VsIn) -> VsOut {
     let wp = u.model * vec4<f32>(inp.pos, 1.0);
     out.world_pos = wp.xyz;
     out.world_n = normalize((u.model * vec4<f32>(inp.normal, 0.0)).xyz);
-    out.color = inp.color * u.tint;
+    if (u.params.w > 0.01) {
+        out.color = inp.color;
+    } else {
+        out.color = inp.color * u.tint;
+    }
     out.clip_pos = u.view_proj * wp;
     return out;
 }
@@ -38,13 +42,18 @@ fn vs_main(inp: VsIn) -> VsOut {
 @fragment
 fn fs_main(inp: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     var base_rgb = inp.color.rgb;
+    var out_a = inp.color.a * u.params.y;
+    if (u.params.w > 0.01) {
+        base_rgb = mix(base_rgb, u.tint.rgb, u.params.w);
+        out_a = out_a * u.tint.a;
+    }
     if (u.params.x > 0.01) {
         let luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
         base_rgb = mix(base_rgb, vec3<f32>(luma * 0.85), u.params.x);
     }
 
     if (u.params.z > 0.5) {
-        return vec4<f32>(base_rgb, inp.color.a * u.params.y);
+        return vec4<f32>(base_rgb, out_a);
     }
 
     let raw_n = normalize(inp.world_n);
@@ -62,6 +71,7 @@ fn fs_main(inp: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
     let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.34;
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim), 0.0) * 0.18;
 
-    let lit = base_rgb * (hemi + ndl_key * 0.78 + ndl_fill) + vec3<f32>(spec + rim);
-    return vec4<f32>(lit, inp.color.a * u.params.y);
+    let emissive = select(vec3<f32>(0.0), u.tint.rgb * (u.params.w * 0.20), u.params.w > 0.01);
+    let lit = base_rgb * (hemi + ndl_key * 0.78 + ndl_fill) + vec3<f32>(spec + rim) + emissive;
+    return vec4<f32>(lit, out_a);
 }

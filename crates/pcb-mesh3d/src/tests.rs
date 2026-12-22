@@ -148,3 +148,93 @@ fn test_bvh_ray_picking_hits_expected_component_and_trace() {
     assert!(!hits.is_empty(), "ray down onto Q1 should hit");
     assert_eq!(hits[0].element_id, ElementId::Footprint(q1.id));
 }
+
+#[test]
+fn test_zone_picking_respects_cutouts_and_other_pours() {
+    use crate::{BvhPicker, ZonePickShape};
+    use std::collections::HashMap;
+
+    // 1. Fractured keyhole GND polygon on F.Cu covering [0..50, 0..40] with cutout [10..20, 10..25].
+    let gnd_poly = vec![
+        [0.0, 0.0],
+        [50.0, 0.0],
+        [50.0, 40.0],
+        [0.0, 40.0],
+        [0.0, 10.0],
+        // Keyhole slit entering cutout [10..20, 10..25] (CW inner loop)
+        [10.0, 10.0],
+        [10.0, 25.0],
+        [20.0, 25.0],
+        [20.0, 10.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ];
+    // 2. Inner +VIN_30V pour sitting cleanly inside the cutout clearance gap: [11..19, 11..24].
+    let vin_poly = vec![[11.0, 11.0], [19.0, 11.0], [19.0, 24.0], [11.0, 24.0]];
+
+    let entries = vec![
+        (ElementId::BoardSubstrate, [0.0, 0.0, 0.0], [50.0, 40.0, 1.6]),
+        (ElementId::Zone(1), [0.0, 0.0, 1.605], [50.0, 40.0, 1.632]),
+        (ElementId::Zone(2), [11.0, 11.0, 1.605], [19.0, 24.0, 1.632]),
+        // Underside B.Cu component sitting beneath (35, 20)
+        (ElementId::Footprint(99), [30.0, 15.0, -1.5], [40.0, 25.0, -0.05]),
+    ];
+    let mut shapes = HashMap::new();
+    shapes.insert(
+        1,
+        ZonePickShape {
+            polygons: vec![gnd_poly],
+            area_mm2: 1850.0,
+        },
+    );
+    shapes.insert(
+        2,
+        ZonePickShape {
+            polygons: vec![vin_poly],
+            area_mm2: 104.0,
+        },
+    );
+
+    let picker = BvhPicker::build_with_zones(entries, shapes);
+    let down = Vec3::new(0.0, 0.0, -1.0);
+
+    // Top-down ray over GND copper hits Zone(1), NOT underside Footprint(99).
+    let hits_gnd = picker.pick_ray(Vec3::new(35.0, 20.0, 30.0), down);
+    assert_eq!(hits_gnd[0].element_id, ElementId::Zone(1));
+
+    // Top-down ray over inner +VIN_30V hits Zone(2), and GND Zone(1) is excluded.
+    let hits_vin = picker.pick_ray(Vec3::new(15.0, 17.0, 30.0), down);
+    assert_eq!(hits_vin[0].element_id, ElementId::Zone(2));
+    assert!(
+        !hits_vin.iter().any(|h| h.element_id == ElementId::Zone(1)),
+        "GND pour must not be hit inside its cutout"
+    );
+
+    // Top-down ray in the clearance gap skips both zones and hits BoardSubstrate.
+    let hits_gap = picker.pick_ray(Vec3::new(10.5, 17.0, 30.0), down);
+    assert_eq!(hits_gap[0].element_id, ElementId::BoardSubstrate);
+
+    // Overlapping unfilled zones on the same layer: smaller-area pour wins over larger enclosing pour.
+    let overlap_entries = vec![
+        (ElementId::Zone(10), [0.0, 0.0, 1.605], [50.0, 40.0, 1.632]),
+        (ElementId::Zone(11), [10.0, 10.0, 1.605], [20.0, 20.0, 1.632]),
+    ];
+    let mut overlap_shapes = HashMap::new();
+    overlap_shapes.insert(
+        10,
+        ZonePickShape {
+            polygons: vec![vec![[0.0, 0.0], [50.0, 0.0], [50.0, 40.0], [0.0, 40.0]]],
+            area_mm2: 2000.0,
+        },
+    );
+    overlap_shapes.insert(
+        11,
+        ZonePickShape {
+            polygons: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+            area_mm2: 100.0,
+        },
+    );
+    let overlap_picker = BvhPicker::build_with_zones(overlap_entries, overlap_shapes);
+    let hits_overlap = overlap_picker.pick_ray(Vec3::new(15.0, 15.0, 30.0), down);
+    assert_eq!(hits_overlap[0].element_id, ElementId::Zone(11));
+}
