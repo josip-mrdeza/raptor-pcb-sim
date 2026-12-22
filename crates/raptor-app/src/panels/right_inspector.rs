@@ -49,6 +49,7 @@ fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32)
                         )
                         .changed()
                     {
+                        app.show_heatmap_overlay = true;
                         app.refresh_heatmap_texture();
                     }
                 }
@@ -188,6 +189,13 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                 }
                 if let Some(dv) = m.voltage_drop_mv {
                     ui.label(format!("Voltage Drop: {dv:.2} mV"));
+                }
+                if let Some(i_a) = m.current_a {
+                    if i_a.abs() >= 1.0 {
+                        ui.label(format!("Current: {i_a:.3} A"));
+                    } else {
+                        ui.label(format!("Current: {:.1} mA", i_a * 1000.0));
+                    }
                 }
                 if let Some(j) = m.current_density_a_mm2 {
                     ui.label(format!("Current Density: {j:.2} A/mm²"));
@@ -394,7 +402,18 @@ fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
                     ui.label(format!("Embedded Files: {}", proj.embedded_assets.len()));
                 }
             }
-            ElementId::Arc(_) => {}
+            ElementId::Arc(aid) => {
+                if let Some(proj) = &app.project
+                    && let Some(arc) = proj.arcs.iter().find(|a| a.id == aid)
+                {
+                    ui.label(format!("Layer: {}", arc.layer_name));
+                    ui.label(format!("Net: {} (#{})", proj.net_name(arc.net_id), arc.net_id));
+                    ui.label(format!("Width: {:.3} mm", arc.width_mm));
+                    ui.label(format!("Start: ({:.2}, {:.2})", arc.start_mm[0], arc.start_mm[1]));
+                    ui.label(format!("Mid: ({:.2}, {:.2})", arc.mid_mm[0], arc.mid_mm[1]));
+                    ui.label(format!("End: ({:.2}, {:.2})", arc.end_mm[0], arc.end_mm[1]));
+                }
+            }
         }
 
         ui.separator();

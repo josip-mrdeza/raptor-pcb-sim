@@ -4,7 +4,7 @@ use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
 use pcb_core::{ElementId, Probe, ProbeScope, UiColorSchema};
 use pcb_mesh3d::{AssembledScene, MeshData, Vertex};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -79,6 +79,7 @@ struct UploadedLayerMesh {
     layer_name: String,
     is_substrate: bool,
     zone_id: Option<u32>,
+    net_id: Option<u32>,
     mesh: GpuMesh,
 }
 
@@ -446,6 +447,7 @@ impl ViewportGpuState {
                 layer_name: lm.layer_name.clone(),
                 is_substrate: lm.is_substrate,
                 zone_id: lm.zone_id,
+                net_id: lm.net_id,
                 mesh: upload_mesh(device, &lm.mesh),
             });
         }
@@ -491,6 +493,8 @@ pub struct PcbViewportCallback {
     pub ghost_mode: bool,
     pub ghost_opacity: f32,
     pub selected: Option<ElementId>,
+    /// Power-rail / net highlights: `net_id -> vivid RGBA highlight color`.
+    pub highlighted_nets: HashMap<u32, [f32; 4]>,
     pub probes: Vec<Probe>,
     pub source_markers: Vec<SourceMarker>,
     pub heatmap: Option<Arc<HeatmapOverlay>>,
@@ -521,7 +525,7 @@ impl CallbackTrait for PcbViewportCallback {
         let bg_top = self.colors.viewport_bg_top.to_rgba_f32();
         let accent = self.colors.accent_primary.to_rgba_f32();
 
-        let ghost_desat = if self.ghost_mode { 0.72 } else { 0.0 };
+        let ghost_desat: f32 = if self.ghost_mode { 0.72 } else { 0.0 };
         let ghost_alpha = if self.ghost_mode {
             self.ghost_opacity.clamp(0.12, 1.0)
         } else {
@@ -585,6 +589,7 @@ impl CallbackTrait for PcbViewportCallback {
             let is_zone_sel = lm.zone_id.is_some()
                 && self.selected == lm.zone_id.map(ElementId::Zone);
             let is_sub_sel = lm.is_substrate && self.selected == Some(ElementId::BoardSubstrate);
+            let net_hl = lm.net_id.and_then(|nid| self.highlighted_nets.get(&nid).copied());
 
             if is_zone_sel {
                 draws.push(mk_draw(
@@ -620,6 +625,43 @@ impl CallbackTrait for PcbViewportCallback {
                         true,
                     ));
                 }
+            } else if let Some(hl_col) = net_hl {
+                // Vivid per-net / power-rail highlight on traces, pads, vias, and pours
+                let mix = if lm.zone_id.is_some() { 0.62 } else { 0.80 };
+                draws.push(mk_draw(
+                    &lm.mesh.vb,
+                    &lm.mesh.ib,
+                    lm.mesh.index_count,
+                    Mat4::IDENTITY,
+                    [hl_col[0], hl_col[1], hl_col[2], 1.0],
+                    0.0,
+                    1.0,
+                    false,
+                    mix,
+                    false,
+                ));
+                if self.heatmap.is_some() {
+                    let z_lift = if lm.layer_name == "B.Cu" {
+                        -0.026
+                    } else if lm.layer_name == "F.Cu" {
+                        0.026
+                    } else {
+                        0.014
+                    };
+                    let overlay_a = if lm.zone_id.is_some() { 0.18 } else { 0.55 };
+                    draws.push(mk_draw(
+                        &lm.mesh.vb,
+                        &lm.mesh.ib,
+                        lm.mesh.index_count,
+                        Mat4::from_translation(Vec3::new(0.0, 0.0, z_lift)),
+                        [hl_col[0], hl_col[1], hl_col[2], overlay_a],
+                        0.0,
+                        1.0,
+                        true,
+                        1.0,
+                        true,
+                    ));
+                }
             } else if is_sub_sel {
                 draws.push(mk_draw(
                     &lm.mesh.vb,
@@ -634,6 +676,12 @@ impl CallbackTrait for PcbViewportCallback {
                     false,
                 ));
             } else {
+                let rail_dim = !self.highlighted_nets.is_empty() && !lm.is_substrate;
+                let desat = if rail_dim {
+                    ghost_desat.max(0.55)
+                } else {
+                    ghost_desat
+                };
                 let alpha = if lm.is_substrate && self.ghost_mode {
                     ghost_alpha * 0.85
                 } else if self.ghost_mode {
@@ -647,7 +695,7 @@ impl CallbackTrait for PcbViewportCallback {
                     lm.mesh.index_count,
                     Mat4::IDENTITY,
                     [1.0, 1.0, 1.0, 1.0],
-                    ghost_desat,
+                    desat,
                     alpha,
                     false,
                     0.0,

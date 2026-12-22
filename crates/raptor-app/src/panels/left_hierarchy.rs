@@ -2,7 +2,8 @@ use crate::app::RaptorApp;
 use crate::theme::{color32_to_hex, hex_to_color32};
 use egui::{CollapsingHeader, RichText, ScrollArea, Ui};
 use pcb_core::{
-    ElementId, LoadWaveform, NetClassHint, ProbeAggregation, ProbeScope, guess_rail_voltage,
+    ElementId, LoadWaveform, NetClassHint, ProbeAggregation, ProbeScope, classify_power_label,
+    guess_rail_voltage,
 };
 
 pub fn draw_left_hierarchy(app: &mut RaptorApp, ui: &mut Ui) {
@@ -52,6 +53,7 @@ pub fn draw_left_hierarchy(app: &mut RaptorApp, ui: &mut Ui) {
                 ui.checkbox(&mut app.prefs.visual_settings.show_components, "3D Components");
                 ui.checkbox(&mut app.prefs.visual_settings.show_probes, "3D Probes");
                 ui.checkbox(&mut app.show_source_markers, "3D Source Markers");
+                ui.checkbox(&mut app.show_trace_currents, "Trace Current Callouts");
             });
 
             // 2. Auto-Detected Power Rails & Pours / Planes (default open)
@@ -416,6 +418,47 @@ fn draw_power_rails_and_pours(
                         }
                         NetClassHint::Signal => ("POUR".to_string(), muted),
                     };
+
+                    let cat = classify_power_label(&rail.name, rail.hint, rail.voltage_v);
+                    let hl_rgba = cat
+                        .map(|c| c.color_rgba())
+                        .unwrap_or([0.75, 0.52, 0.99, 1.0]);
+                    let hl_c32 = egui::Color32::from_rgb(
+                        (hl_rgba[0] * 255.0).round() as u8,
+                        (hl_rgba[1] * 255.0).round() as u8,
+                        (hl_rgba[2] * 255.0).round() as u8,
+                    );
+                    let is_net_hl = app.highlighted_net_ids.contains_key(&rail.net_id)
+                        || cat.is_some_and(|c| app.highlighted_power_labels.contains(&c));
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("●")
+                                    .small()
+                                    .color(if is_net_hl { hl_c32 } else { muted }),
+                            )
+                            .fill(if is_net_hl {
+                                hl_c32.linear_multiply(0.25)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if is_net_hl { hl_c32 } else { muted.linear_multiply(0.4) },
+                            )),
+                        )
+                        .on_hover_text("Highlight this rail's traces, pads, vias & pours in 3D")
+                        .clicked()
+                    {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            app.highlighted_net_ids.entry(rail.net_id)
+                        {
+                            e.insert(hl_rgba);
+                        } else {
+                            app.highlighted_net_ids.remove(&rail.net_id);
+                        }
+                    }
 
                     ui.label(RichText::new(&rail.name).strong());
                     ui.label(RichText::new(badge_txt).small().monospace().color(badge_col));

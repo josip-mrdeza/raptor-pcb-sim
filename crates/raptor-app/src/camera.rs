@@ -121,6 +121,25 @@ impl OrbitCamera {
         self.distance = dist.clamp(6.0, 120.0);
     }
 
+    /// Projects a 3D world-space point (mm) into normalized viewport coordinates `(u, v, ndc_z)`
+    /// where `u, v ∈ [0, 1]` inside the viewport and `ndc_z ∈ [0, 1]` in front of the camera.
+    pub fn world_to_viewport(&self, pos: Vec3, aspect: f32) -> Option<[f32; 3]> {
+        let clip = self.view_proj(aspect) * Vec4::new(pos.x, pos.y, pos.z, 1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.z < 0.0 || ndc.z > 1.0 {
+            return None;
+        }
+        let u = (ndc.x + 1.0) * 0.5;
+        let v = (1.0 - ndc.y) * 0.5;
+        if !(-0.05..=1.05).contains(&u) || !(-0.05..=1.05).contains(&v) {
+            return None;
+        }
+        Some([u, v, ndc.z])
+    }
+
     /// Computes a world-space picking ray `(origin, direction)` from normalized viewport coordinates `u, v ∈ [0, 1]`.
     pub fn screen_ray(&self, u: f32, v: f32, aspect: f32) -> (Vec3, Vec3) {
         let ndc_x = u * 2.0 - 1.0;
