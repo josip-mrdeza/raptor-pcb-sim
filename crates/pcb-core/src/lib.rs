@@ -19,8 +19,8 @@ pub use color::{ColormapKind, HexColor, UiColorSchema, sample_colormap};
 pub use materials::{Material, MaterialId, MaterialLibrary};
 pub use model::{
     BoardOutline, CopperZone, EmbeddedAsset, Footprint, LayerKind, ModelRef, ModelSource, Net,
-    NetClassHint, Pad, PadKind, PadShape, PcbProject, Stackup, StackupLayer, TraceArc,
-    TraceSegment, Via, guess_rail_voltage,
+    NetClassHint, Pad, PadKind, PadShape, PcbProject, PowerLabelCategory, Stackup, StackupLayer,
+    TraceArc, TraceSegment, Via, classify_power_label, guess_rail_voltage,
 };
 pub use prefs::{
     AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings,

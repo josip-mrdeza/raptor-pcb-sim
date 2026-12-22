@@ -7,9 +7,9 @@ use crate::theme::{apply_theme, hex_to_color32};
 use crate::viewport_3d::{HeatmapOverlay, PcbViewportCallback, SourceMarker, ViewportGpuState};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
-    AppPreferences, ElementId, ElementMetrics, FieldQuantity, PcbProject, Probe, ProbeAggregation,
-    ProbeScope, TimeSeriesBuffer, load_preferences, resolve_presets_path, sample_colormap,
-    save_preferences_atomic,
+    AppPreferences, ElementId, ElementMetrics, FieldQuantity, PcbProject, PowerLabelCategory,
+    Probe, ProbeAggregation, ProbeScope, TimeSeriesBuffer, classify_power_label, load_preferences,
+    resolve_presets_path, sample_colormap, save_preferences_atomic,
 };
 use pcb_mesh3d::{AssembledScene, AssemblyOptions};
 use sim_engine::{ComputeContext, HotpathReport, SimFrameSnapshot, SimGrid, SolverId};
@@ -51,10 +51,14 @@ pub struct RaptorApp {
     pub heatmap_range: Option<(f32, f32)>,
     pub heatmap_layer_idx: usize,
     pub active_field: FieldQuantity,
+    pub show_heatmap_overlay: bool,
+    pub show_trace_currents: bool,
 
     pub camera: OrbitCamera,
     pub hidden_layers: HashSet<String>,
     pub hidden_zones: HashSet<u32>,
+    pub highlighted_power_labels: HashSet<PowerLabelCategory>,
+    pub highlighted_net_ids: HashMap<u32, [f32; 4]>,
     pub show_source_markers: bool,
     pub selected: Option<ElementId>,
     pub hovered_world_mm: Option<[f32; 3]>,
@@ -115,9 +119,13 @@ impl RaptorApp {
             heatmap_range: None,
             heatmap_layer_idx: 0,
             active_field: FieldQuantity::TemperatureC,
+            show_heatmap_overlay: true,
+            show_trace_currents: true,
             camera: OrbitCamera::default(),
             hidden_layers: HashSet::new(),
             hidden_zones: HashSet::new(),
+            highlighted_power_labels: HashSet::new(),
+            highlighted_net_ids: HashMap::new(),
             show_source_markers: true,
             selected: None,
             hovered_world_mm: None,
@@ -311,6 +319,11 @@ impl RaptorApp {
     }
 
     pub fn refresh_heatmap_texture(&mut self) {
+        if !self.show_heatmap_overlay {
+            self.heatmap = None;
+            self.heatmap_range = None;
+            return;
+        }
         let (Some(grid), Some(snap)) = (&self.sim_grid, &self.last_snapshot) else {
             self.heatmap = None;
             self.heatmap_range = None;
@@ -456,6 +469,8 @@ impl RaptorApp {
                     self.heatmap_range = None;
                     self.hotpaths.clear();
                     self.hidden_zones.clear();
+                    self.highlighted_power_labels.clear();
+                    self.highlighted_net_ids.clear();
                     self.element_metrics.clear();
                     self.time_series.clear();
                     self.seed_default_probes();
@@ -505,6 +520,36 @@ impl RaptorApp {
         if need_heatmap_refresh {
             self.refresh_heatmap_texture();
         }
+    }
+
+    /// Resolves all active power-label category highlights + individual net highlights
+    /// into a `net_id -> RGBA` map for zero-rebuild 3D viewport rendering.
+    pub fn resolved_highlighted_nets(&self) -> HashMap<u32, [f32; 4]> {
+        let mut map = HashMap::new();
+        if let Some(proj) = &self.project
+            && !self.highlighted_power_labels.is_empty()
+        {
+            for net in &proj.nets {
+                if net.name.is_empty() {
+                    continue;
+                }
+                let active_v = proj
+                    .boundary_conditions
+                    .voltage_sources
+                    .iter()
+                    .find(|vs| vs.net_id == net.id && vs.enabled)
+                    .map(|vs| vs.voltage_v);
+                if let Some(cat) = classify_power_label(&net.name, net.hint, active_v)
+                    && self.highlighted_power_labels.contains(&cat)
+                {
+                    map.insert(net.id, cat.color_rgba());
+                }
+            }
+        }
+        for (&nid, &col) in &self.highlighted_net_ids {
+            map.insert(nid, col);
+        }
+        map
     }
 
     fn build_source_markers(&self) -> Vec<SourceMarker> {
@@ -754,6 +799,7 @@ impl RaptorApp {
             Vec::new()
         };
         let ghost_mode = self.prefs.visual_settings.auto_ghost_on_heatmap && self.heatmap.is_some();
+        let highlighted_nets = self.resolved_highlighted_nets();
         let cb = egui_wgpu::Callback::new_paint_callback(
             rect,
             PcbViewportCallback {
@@ -770,6 +816,7 @@ impl RaptorApp {
                 ghost_mode,
                 ghost_opacity: self.prefs.visual_settings.ghost_board_opacity,
                 selected: self.selected,
+                highlighted_nets,
                 probes: self.probes.clone(),
                 source_markers,
                 heatmap: self.heatmap.clone(),
@@ -777,8 +824,13 @@ impl RaptorApp {
         );
         ui.painter().add(cb);
 
+        // Floating per-trace current measurement callouts projected over traces in 3D
+        if self.show_trace_currents && !self.element_metrics.is_empty() {
+            self.draw_trace_current_overlays(ui, rect, aspect);
+        }
+
         // Compact floating colorbar legend when a simulation heatmap is active
-        if let Some((mn, mx)) = self.heatmap_range {
+        let legend_box_rect = if let Some((mn, mx)) = self.heatmap_range {
             let bar_w = 18.0;
             let bar_h = 150.0;
             let pad = 14.0;
@@ -837,7 +889,14 @@ impl RaptorApp {
                 FontId::monospace(10.5),
                 text_col,
             );
-        }
+            Some(box_rect)
+        } else {
+            None
+        };
+
+        // Floating HUDs: Overlay selector dropdown (bottom-right next to legend) + Power-rail highlight bar (top-left)
+        self.draw_viewport_overlay_hud(ui.ctx(), rect, legend_box_rect);
+        self.draw_viewport_power_rail_hud(ui.ctx(), rect);
 
         // Subtle viewport interaction hint
         if self.project.is_none() {
@@ -850,13 +909,419 @@ impl RaptorApp {
             );
         } else if self.probe_place_mode {
             ui.painter().text(
-                pos2(rect.center().x, rect.top() + 24.0),
+                pos2(rect.center().x, rect.top() + 56.0),
                 Align2::CENTER_TOP,
                 RichText::new("Click on the PCB to place a probe (Esc to cancel)").text().to_string(),
                 FontId::proportional(13.0),
                 hex_to_color32(self.prefs.ui_colors.accent_primary),
             );
         }
+    }
+
+    fn draw_trace_current_overlays(&self, ui: &egui::Ui, rect: Rect, aspect: f32) {
+        let Some(proj) = &self.project else {
+            return;
+        };
+        let total_t = proj.stackup.total_thickness_mm.max(0.4);
+        let z_for_layer = |lname: &str| -> f32 {
+            if lname == "F.Cu" {
+                total_t + 0.14
+            } else if lname == "B.Cu" {
+                -0.14
+            } else {
+                proj.stackup.z_mid_for_copper(lname) + 0.06
+            }
+        };
+
+        struct TraceCallout {
+            eid: ElementId,
+            pos_3d: glam::Vec3,
+            current_a: f32,
+            is_selected: bool,
+        }
+
+        let mut cands: Vec<TraceCallout> = Vec::new();
+        for seg in &proj.segments {
+            if self.hidden_layers.contains(&seg.layer_name) {
+                continue;
+            }
+            let eid = ElementId::Segment(seg.id);
+            let is_selected = self.selected == Some(eid);
+            let Some(m) = self.element_metrics.get(&eid) else {
+                continue;
+            };
+            let Some(cur_a) = m.current_a else {
+                continue;
+            };
+            if !is_selected && (cur_a < 0.01 || seg.length_mm() < 0.35) {
+                continue;
+            }
+            let mid = [
+                0.5 * (seg.start_mm[0] + seg.end_mm[0]),
+                0.5 * (seg.start_mm[1] + seg.end_mm[1]),
+                z_for_layer(&seg.layer_name),
+            ];
+            cands.push(TraceCallout {
+                eid,
+                pos_3d: glam::Vec3::from_array(mid),
+                current_a: cur_a,
+                is_selected,
+            });
+        }
+        for arc in &proj.arcs {
+            if self.hidden_layers.contains(&arc.layer_name) {
+                continue;
+            }
+            let eid = ElementId::Arc(arc.id);
+            let is_selected = self.selected == Some(eid);
+            let Some(m) = self.element_metrics.get(&eid) else {
+                continue;
+            };
+            let Some(cur_a) = m.current_a else {
+                continue;
+            };
+            if !is_selected && cur_a < 0.01 {
+                continue;
+            }
+            let mid = [arc.mid_mm[0], arc.mid_mm[1], z_for_layer(&arc.layer_name)];
+            cands.push(TraceCallout {
+                eid,
+                pos_3d: glam::Vec3::from_array(mid),
+                current_a: cur_a,
+                is_selected,
+            });
+        }
+
+        cands.sort_by(|a, b| {
+            b.is_selected.cmp(&a.is_selected).then_with(|| {
+                b.current_a
+                    .partial_cmp(&a.current_a)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+
+        let painter = ui.painter().with_clip_rect(rect);
+        let accent = hex_to_color32(self.prefs.ui_colors.accent_primary);
+        let safe_rect = rect.shrink2(vec2(16.0, 52.0));
+        let mut placed: Vec<Rect> = Vec::new();
+        let max_labels = 24usize;
+
+        for c in cands {
+            if placed.len() >= max_labels && !c.is_selected {
+                break;
+            }
+            let Some([u, v, _ndc_z]) = self.camera.world_to_viewport(c.pos_3d, aspect) else {
+                continue;
+            };
+            let screen_pt = pos2(rect.left() + u * rect.width(), rect.top() + v * rect.height());
+            if !safe_rect.contains(screen_pt) {
+                continue;
+            }
+
+            let label = format_current_a(c.current_a);
+            let font = FontId::monospace(10.5);
+            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+            let pill_size = galley.size() + vec2(10.0, 4.0);
+            let pill_pos = pos2(
+                screen_pt.x - pill_size.x * 0.5,
+                screen_pt.y - pill_size.y - 6.0,
+            );
+            let pill_rect = Rect::from_min_size(pill_pos, pill_size);
+            let padded = pill_rect.expand(4.0);
+
+            if !c.is_selected && placed.iter().any(|r| r.intersects(padded)) {
+                continue;
+            }
+
+            let badge_col = if c.is_selected {
+                accent
+            } else if c.current_a >= 5.0 {
+                Color32::from_rgb(0xFB, 0x71, 0x85) // coral hot
+            } else if c.current_a >= 2.0 {
+                Color32::from_rgb(0xFB, 0xBF, 0x24) // amber
+            } else if c.current_a >= 0.5 {
+                Color32::from_rgb(0x34, 0xD3, 0x99) // emerald
+            } else {
+                Color32::from_rgb(0x38, 0xBD, 0xF8) // cyan
+            };
+
+            painter.circle_filled(screen_pt, 2.5, badge_col);
+            painter.line_segment(
+                [screen_pt, pos2(screen_pt.x, pill_rect.bottom())],
+                Stroke::new(1.0, badge_col.linear_multiply(0.8)),
+            );
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(15, 14, 22, 220),
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(4),
+                Stroke::new(if c.is_selected { 1.5 } else { 1.0 }, badge_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(pill_rect.left() + 5.0, pill_rect.top() + 2.0),
+                galley,
+                badge_col,
+            );
+            let _ = c.eid;
+            placed.push(padded);
+        }
+    }
+
+    fn draw_viewport_overlay_hud(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        legend_rect: Option<Rect>,
+    ) {
+        let anchor = if let Some(lr) = legend_rect {
+            pos2(lr.left() - 10.0, lr.bottom())
+        } else {
+            pos2(rect.right() - 14.0, rect.bottom() - 14.0)
+        };
+        let border = hex_to_color32(self.prefs.ui_colors.border_subtle);
+        let accent = hex_to_color32(self.prefs.ui_colors.accent_primary);
+
+        egui::Area::new(egui::Id::unique("raptor_viewport_overlay_hud"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 17, 24, 225))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            let selected_label = if !self.show_heatmap_overlay {
+                                "Overlay: Off".to_string()
+                            } else {
+                                format!(
+                                    "{} [{}]",
+                                    self.active_field.short_label(),
+                                    self.active_field.unit()
+                                )
+                            };
+
+                            let mut changed = false;
+                            egui::ComboBox::from_id_salt("viewport_overlay_selector")
+                                .selected_text(selected_label)
+                                .width(138.0)
+                                .show_ui(ui, |ui| {
+                                    for &q in FieldQuantity::ALL {
+                                        let is_cur =
+                                            self.show_heatmap_overlay && self.active_field == q;
+                                        let txt = format!("{} [{}]", q.label(), q.unit());
+                                        if ui.selectable_label(is_cur, txt).clicked() {
+                                            self.active_field = q;
+                                            self.show_heatmap_overlay = true;
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .selectable_label(
+                                            !self.show_heatmap_overlay,
+                                            "Off (No Overlay)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_heatmap_overlay = false;
+                                        changed = true;
+                                    }
+                                });
+                            if changed {
+                                self.refresh_heatmap_texture();
+                            }
+
+                            // Quick copper layer switcher when board has multiple copper layers
+                            let layer_names: Vec<String> = self
+                                .project
+                                .as_ref()
+                                .map(|p| {
+                                    p.stackup
+                                        .copper_layers()
+                                        .iter()
+                                        .map(|l| l.name.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if layer_names.len() > 1 {
+                                let cur_idx =
+                                    self.heatmap_layer_idx.min(layer_names.len() - 1);
+                                let mut layer_changed = false;
+                                egui::ComboBox::from_id_salt("viewport_layer_selector")
+                                    .selected_text(&layer_names[cur_idx])
+                                    .width(64.0)
+                                    .show_ui(ui, |ui| {
+                                        for (i, lname) in layer_names.iter().enumerate() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.heatmap_layer_idx,
+                                                    i,
+                                                    lname,
+                                                )
+                                                .changed()
+                                            {
+                                                layer_changed = true;
+                                            }
+                                        }
+                                    });
+                                if layer_changed {
+                                    self.refresh_heatmap_texture();
+                                }
+                            }
+
+                            // Trace current [A] callouts toggle
+                            let btn_text = if self.show_trace_currents {
+                                RichText::new("I Traces").small().strong().color(accent)
+                            } else {
+                                RichText::new("I Traces").small()
+                            };
+                            if ui
+                                .toggle_value(&mut self.show_trace_currents, btn_text)
+                                .on_hover_text(
+                                    "Show live current [A] measurements directly over traces in 3D",
+                                )
+                                .changed()
+                            {
+                                // no-op; state toggled in place
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_viewport_power_rail_hud(&mut self, ctx: &egui::Context, rect: Rect) {
+        let Some(proj) = &self.project else {
+            return;
+        };
+
+        // Group detected power rails into the 5 quick-highlight label buckets
+        let mut bucket_nets: HashMap<PowerLabelCategory, Vec<String>> = HashMap::new();
+        for net in &proj.nets {
+            if net.name.is_empty() {
+                continue;
+            }
+            let active_v = proj
+                .boundary_conditions
+                .voltage_sources
+                .iter()
+                .find(|vs| vs.net_id == net.id && vs.enabled)
+                .map(|vs| vs.voltage_v);
+            if let Some(cat) = classify_power_label(&net.name, net.hint, active_v) {
+                bucket_nets.entry(cat).or_default().push(net.name.clone());
+            }
+        }
+
+        let border = hex_to_color32(self.prefs.ui_colors.border_subtle);
+        let muted = hex_to_color32(self.prefs.ui_colors.text_muted);
+
+        egui::Area::new(egui::Id::unique("raptor_viewport_rail_hud"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(rect.left() + 12.0, rect.top() + 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 17, 24, 220))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new("Highlight:").small().color(muted));
+
+                            for &cat in PowerLabelCategory::ALL {
+                                let nets = bucket_nets.get(&cat);
+                                let count = nets.map(|v| v.len()).unwrap_or(0);
+                                let active = self.highlighted_power_labels.contains(&cat);
+                                let [r, g, b] = cat.color_rgb_u8();
+                                let col = Color32::from_rgb(r, g, b);
+
+                                let fill = if active {
+                                    Color32::from_rgba_unmultiplied(r, g, b, 58)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(30, 29, 40, 200)
+                                };
+                                let stroke_col = if active {
+                                    col
+                                } else if count > 0 {
+                                    col.linear_multiply(0.45)
+                                } else {
+                                    border
+                                };
+                                let label_txt = if count > 0 {
+                                    format!("● {} ({})", cat.label(), count)
+                                } else {
+                                    format!("● {}", cat.label())
+                                };
+                                let txt_col = if active {
+                                    col
+                                } else if count > 0 {
+                                    hex_to_color32(self.prefs.ui_colors.text_primary)
+                                } else {
+                                    muted
+                                };
+
+                                let btn = egui::Button::new(
+                                    RichText::new(label_txt).small().strong().color(txt_col),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(if active { 1.5 } else { 1.0 }, stroke_col))
+                                .corner_radius(CornerRadius::same(5));
+
+                                let resp = ui.add_enabled(count > 0, btn);
+                                if resp.clicked() {
+                                    if active {
+                                        self.highlighted_power_labels.remove(&cat);
+                                    } else {
+                                        self.highlighted_power_labels.insert(cat);
+                                    }
+                                }
+                                let hover_tip = if let Some(names) = nets {
+                                    format!(
+                                        "Highlight {} rails in 3D:\n{}",
+                                        cat.label(),
+                                        names.join(", ")
+                                    )
+                                } else {
+                                    format!("No {} rails detected on this board", cat.label())
+                                };
+                                resp.on_hover_text(hover_tip);
+                            }
+
+                            if (!self.highlighted_power_labels.is_empty()
+                                || !self.highlighted_net_ids.is_empty())
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text("Clear all power-rail highlights")
+                                    .clicked()
+                            {
+                                self.highlighted_power_labels.clear();
+                                self.highlighted_net_ids.clear();
+                            }
+                        });
+                    });
+            });
+    }
+}
+
+fn format_current_a(amps: f32) -> String {
+    let a = amps.abs();
+    if a >= 10.0 {
+        format!("{a:.1} A")
+    } else if a >= 1.0 {
+        format!("{a:.2} A")
+    } else if a >= 0.01 {
+        format!("{:.0} mA", a * 1000.0)
+    } else {
+        format!("{:.1} mA", a * 1000.0)
     }
 }
 

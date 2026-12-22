@@ -168,6 +168,7 @@ fn test_ir_drop_analytical_trace_resistance() {
         owner_element: vec![None; n],
         layer_fr4_thickness_m: vec![1.6e-3],
         via_links: Vec::new(),
+        trace_cross_section_mm2: std::collections::HashMap::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: vec![(0, 5.0), (nx as u32, 5.0)],
             current_injections: vec![
@@ -323,6 +324,7 @@ fn test_thermal_steady_state_analytical_cooling() {
         owner_element: vec![None; n],
         layer_fr4_thickness_m: vec![0.4e-3], // low thermal mass so it reaches steady state quickly
         via_links: Vec::new(),
+        trace_cross_section_mm2: std::collections::HashMap::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: Vec::new(),
             current_injections: Vec::new(),
@@ -776,5 +778,53 @@ fn test_gpu_vs_cpu_rasterizer_parity() {
     assert!(
         mask_diff <= max_allowed && net_diff <= max_allowed && owner_diff <= max_allowed && thick_diff <= max_allowed,
         "GPU vs CPU rasterizer divergence too high (n={n}, tol={max_allowed}): mask={mask_diff}, net={net_diff}, owner={owner_diff}, thick={thick_diff}"
+    );
+}
+
+#[test]
+fn test_trace_current_a_measurement_accuracy() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.2,
+        VramBudget {
+            budget_bytes: 512 * 1024 * 1024,
+        },
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+
+    let res = crate::solve_ir_drop(
+        &crate::ComputeContext::cpu_only(),
+        &grid,
+        &crate::IrDropConfig::default(),
+        None,
+        None,
+        &CancellationToken::new(),
+    )
+    .expect("solve ir");
+
+    let mut max_trace_i = 0.0f32;
+    let mut trace_count_with_i = 0usize;
+    for (eid, m) in &res.element_metrics {
+        if matches!(eid, pcb_core::ElementId::Segment(_))
+            && let Some(i_a) = m.current_a
+            && i_a > 0.05
+        {
+            trace_count_with_i += 1;
+            max_trace_i = max_trace_i.max(i_a);
+        }
+    }
+    assert!(
+        trace_count_with_i > 0,
+        "expected non-zero current_a on active power traces"
+    );
+    assert!(
+        (0.5..=20.0).contains(&max_trace_i),
+        "expected physically plausible trace current on buck demo, got {max_trace_i:.3} A"
     );
 }
