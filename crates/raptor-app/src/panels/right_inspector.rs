@@ -1,0 +1,334 @@
+use crate::app::{RaptorApp, RightTab};
+use crate::theme::hex_to_color32;
+use egui::{RichText, ScrollArea, Stroke, Ui};
+use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
+use pcb_core::{ElementId, FieldQuantity, downsample_lttb, export_csv};
+
+pub fn draw_right_inspector(app: &mut RaptorApp, ui: &mut Ui) {
+    let accent = hex_to_color32(app.prefs.ui_colors.accent_primary);
+
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut app.right_tab,
+            RightTab::TimeGraphs,
+            RichText::new("📈 Time Graphs").strong(),
+        );
+        ui.selectable_value(
+            &mut app.right_tab,
+            RightTab::Inspector,
+            RichText::new("🔍 Inspector").strong(),
+        );
+    });
+    ui.separator();
+
+    match app.right_tab {
+        RightTab::TimeGraphs => draw_time_graphs_tab(app, ui, accent),
+        RightTab::Inspector => draw_inspector_tab(app, ui, accent),
+    }
+}
+
+fn draw_time_graphs_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
+    let muted = hex_to_color32(app.prefs.ui_colors.text_muted);
+
+    ui.horizontal(|ui| {
+        ui.label("Field:");
+        egui::ComboBox::from_id_salt("graph_qty")
+            .selected_text(format!(
+                "{} [{}]",
+                app.active_field.label(),
+                app.active_field.unit()
+            ))
+            .width(175.0)
+            .show_ui(ui, |ui| {
+                for &q in FieldQuantity::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut app.active_field,
+                            q,
+                            format!("{} [{}]", q.label(), q.unit()),
+                        )
+                        .changed()
+                    {
+                        app.refresh_heatmap_texture();
+                    }
+                }
+            });
+    });
+
+    ui.horizontal(|ui| {
+        if ui.small_button("Export CSV").clicked() {
+            let csv = export_csv(&app.time_series, &app.probes);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("raptor_probe_timeseries.csv")
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            {
+                match std::fs::write(&path, csv) {
+                    Ok(()) => app.status_msg = format!("Exported CSV to {}", path.display()),
+                    Err(e) => app.status_msg = format!("CSV export failed: {e}"),
+                }
+            }
+        }
+        if ui.small_button("Clear").clicked() {
+            app.time_series.clear();
+        }
+    });
+
+    let qty = app.active_field;
+    let plot_h = (ui.available_height() * 0.56).clamp(200.0, 420.0);
+
+    Plot::new("raptor_probe_time_plot")
+        .height(plot_h)
+        .legend(Legend::default().position(Corner::LeftTop))
+        .x_axis_label("Time [s]")
+        .y_axis_label(format!("{} [{}]", qty.label(), qty.unit()))
+        .show(ui, |plot_ui| {
+            for probe in &app.probes {
+                if !probe.enabled {
+                    continue;
+                }
+                let raw = app.time_series.get(probe.id, qty);
+                if raw.is_empty() {
+                    continue;
+                }
+                let reduced = downsample_lttb(raw, 1000);
+                let pts: PlotPoints<'_> = reduced.into_iter().map(|(x, y)| [x, y]).collect();
+                let color = hex_to_color32(probe.color);
+                plot_ui.line(
+                    Line::new(
+                        format!("{} ({:.1}mm)", probe.name, probe.radius_mm),
+                        pts,
+                    )
+                    .color(color)
+                    .width(2.2),
+                );
+            }
+        });
+
+    ui.separator();
+    ui.label(RichText::new("Live Probe Readouts").strong().color(accent));
+
+    ScrollArea::vertical().show(ui, |ui| {
+        if app.probes.is_empty() {
+            ui.label(RichText::new("No probes placed.").small().color(muted));
+            return;
+        }
+        for probe in &app.probes {
+            let color = hex_to_color32(probe.color);
+            let latest = app.time_series.latest_value(probe.id, qty);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, color);
+                let val_str = latest
+                    .map(|v| format!("{v:.3} {}", qty.unit()))
+                    .unwrap_or_else(|| "—".to_string());
+                ui.label(format!("{}:", probe.name));
+                ui.label(
+                    RichText::new(val_str)
+                        .monospace()
+                        .strong()
+                        .color(if probe.enabled { color } else { muted }),
+                );
+            });
+        }
+
+        ui.separator();
+        ui.label(RichText::new("Heatmap Layer").small().color(muted));
+        let layer_count = app
+            .project
+            .as_ref()
+            .map(|p| p.copper_layer_count().max(1))
+            .unwrap_or(1);
+        if ui
+            .add(
+                egui::Slider::new(&mut app.heatmap_layer_idx, 0..=layer_count - 1)
+                    .prefix("Copper Layer "),
+            )
+            .changed()
+        {
+            app.refresh_heatmap_texture();
+        }
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(0.5, muted.linear_multiply(0.3)),
+        );
+    });
+}
+
+fn draw_inspector_tab(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
+    let muted = hex_to_color32(app.prefs.ui_colors.text_muted);
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let Some(selected) = app.selected else {
+            ui.label(
+                RichText::new("Click any component, pad, trace, via, zone, or probe in the 3D viewport to inspect all properties and live simulation metrics.")
+                    .color(muted),
+            );
+            draw_boundary_summary(app, ui, accent);
+            return;
+        };
+
+        ui.label(
+            RichText::new(format!("{} — {:?}", selected.category_label(), selected))
+                .strong()
+                .color(accent),
+        );
+        ui.separator();
+
+        // Live simulated telemetry for selected element
+        if let Some(m) = app.element_metrics.get(&selected) {
+            ui.group(|ui| {
+                ui.label(RichText::new("Simulation Readouts").strong());
+                if let Some(t) = m.temp_c {
+                    ui.label(format!("Peak Temp: {t:.2} °C"));
+                }
+                if let Some(v) = m.voltage_v {
+                    ui.label(format!("Voltage: {v:.4} V"));
+                }
+                if let Some(dv) = m.voltage_drop_mv {
+                    ui.label(format!("Voltage Drop: {dv:.2} mV"));
+                }
+                if let Some(j) = m.current_density_a_mm2 {
+                    ui.label(format!("Current Density: {j:.2} A/mm²"));
+                }
+                if let Some(p) = m.power_loss_mw {
+                    ui.label(format!("Joule Power Loss: {p:.3} mW"));
+                }
+            });
+        }
+
+        // Editable element properties
+        match selected {
+            ElementId::Footprint(fid) => {
+                if let Some(fp) = app
+                    .project
+                    .as_mut()
+                    .and_then(|p| p.footprints.iter_mut().find(|f| f.id == fid))
+                {
+                    egui::Grid::new("fp_props").num_columns(2).show(ui, |ui| {
+                        ui.label("Reference");
+                        ui.label(RichText::new(&fp.reference).strong());
+                        ui.end_row();
+                        ui.label("Value");
+                        ui.label(&fp.value);
+                        ui.end_row();
+                        ui.label("Footprint");
+                        ui.label(&fp.library_id);
+                        ui.end_row();
+                        ui.label("Layer");
+                        ui.label(&fp.layer_name);
+                        ui.end_row();
+                        ui.label("Position [mm]");
+                        ui.label(format!("({:.2}, {:.2})", fp.pos_mm[0], fp.pos_mm[1]));
+                        ui.end_row();
+                        ui.label("Rotation [°]");
+                        ui.label(format!("{:.1}", fp.rotation_deg));
+                        ui.end_row();
+                        ui.label("3D Model Source");
+                        ui.label(fp.model_source.badge());
+                        ui.end_row();
+                        ui.label("TDP Power [W]");
+                        ui.add(egui::DragValue::new(&mut fp.power_dissipation_w).speed(0.05).range(0.0..=100.0));
+                        ui.end_row();
+                        ui.label("DNP");
+                        ui.checkbox(&mut fp.dnp, "");
+                        ui.end_row();
+                    });
+                    if !fp.properties.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Custom KiCad Properties").strong());
+                        for (k, v) in &fp.properties {
+                            ui.label(format!("{k}: {v}"));
+                        }
+                    }
+                }
+            }
+            ElementId::Segment(sid) => {
+                if let Some(proj) = &app.project
+                    && let Some(seg) = proj.segments.iter().find(|s| s.id == sid)
+                {
+                    ui.label(format!("Layer: {}", seg.layer_name));
+                    ui.label(format!("Net: {} (#{})", proj.net_name(seg.net_id), seg.net_id));
+                    ui.label(format!("Width: {:.3} mm", seg.width_mm));
+                    ui.label(format!("Length: {:.3} mm", seg.length_mm()));
+                    ui.label(format!("Start: ({:.2}, {:.2})", seg.start_mm[0], seg.start_mm[1]));
+                    ui.label(format!("End: ({:.2}, {:.2})", seg.end_mm[0], seg.end_mm[1]));
+                }
+            }
+            ElementId::Via(vid) => {
+                if let Some(proj) = &app.project
+                    && let Some(v) = proj.vias.iter().find(|v| v.id == vid)
+                {
+                    ui.label(format!("Net: {} (#{})", proj.net_name(v.net_id), v.net_id));
+                    ui.label(format!("Span: {} → {}", v.start_layer, v.end_layer));
+                    ui.label(format!("Pad / Drill: {:.3} / {:.3} mm", v.size_mm, v.drill_mm));
+                    ui.label(format!("Plating: {:.3} mm", v.plating_thickness_mm));
+                    ui.label(format!("Position: ({:.2}, {:.2})", v.pos_mm[0], v.pos_mm[1]));
+                }
+            }
+            ElementId::Pad(pid) => {
+                if let Some(proj) = &app.project
+                    && let Some(p) = proj.pads.iter().find(|p| p.id == pid)
+                {
+                    ui.label(format!("Pad #: {}", p.number));
+                    ui.label(format!("Net: {} (#{})", proj.net_name(p.net_id), p.net_id));
+                    ui.label(format!("Size: {:.2} × {:.2} mm", p.size_mm[0], p.size_mm[1]));
+                    ui.label(format!("Layers: {}", p.layers.join(", ")));
+                }
+            }
+            ElementId::Zone(zid) => {
+                if let Some(proj) = &app.project
+                    && let Some(z) = proj.zones.iter().find(|z| z.id == zid)
+                {
+                    ui.label(format!("Layer: {}", z.layer_name));
+                    ui.label(format!("Net: {} (#{})", z.net_name, z.net_id));
+                    ui.label(format!("Filled Polygons: {}", z.filled_polygons.len()));
+                }
+            }
+            ElementId::Probe(pid) => {
+                if let Some(p) = app.probes.iter_mut().find(|p| p.id == pid) {
+                    ui.text_edit_singleline(&mut p.name);
+                    ui.add(egui::Slider::new(&mut p.radius_mm, 0.2..=15.0).text("Radius [mm]"));
+                    ui.label(format!(
+                        "Pos: ({:.2}, {:.2}, {:.2}) mm",
+                        p.position_mm[0], p.position_mm[1], p.position_mm[2]
+                    ));
+                    ui.label(format!("Scope: {}", p.scope.label()));
+                }
+            }
+            ElementId::BoardSubstrate => {
+                if let Some(proj) = &app.project {
+                    ui.label(format!("Board: {}", proj.name));
+                    ui.label(format!("KiCad Version: {}", proj.kicad_version));
+                    ui.label(format!("Thickness: {:.3} mm", proj.stackup.total_thickness_mm));
+                    ui.label(format!("Copper Layers: {}", proj.copper_layer_count()));
+                    ui.label(format!("Embedded Files: {}", proj.embedded_assets.len()));
+                }
+            }
+            ElementId::Arc(_) => {}
+        }
+
+        ui.separator();
+        draw_boundary_summary(app, ui, accent);
+    });
+}
+
+fn draw_boundary_summary(app: &mut RaptorApp, ui: &mut Ui, accent: egui::Color32) {
+    let Some(proj) = app.project.as_mut() else {
+        return;
+    };
+    ui.label(RichText::new("Boundary Conditions").strong().color(accent));
+    for vs in &mut proj.boundary_conditions.voltage_sources {
+        ui.horizontal(|ui| {
+            ui.label(&vs.name);
+            ui.add(egui::DragValue::new(&mut vs.voltage_v).speed(0.1).suffix(" V"));
+        });
+    }
+    for ld in &mut proj.boundary_conditions.current_loads {
+        ui.horizontal(|ui| {
+            ui.label(&ld.name);
+            ui.add(egui::DragValue::new(&mut ld.current_a).speed(0.1).suffix(" A"));
+        });
+    }
+}

@@ -44,6 +44,40 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - Custom offscreen Z-buffered `wgpu` 3D PBR viewport embedded inside `egui` (`egui_wgpu::CallbackTrait`) with studio lighting, instanced component meshes, automatic Board Ghost Mode, `Rgba8Unorm` colormapped heatmap overlays, selection bounding highlights, and translucent 3D probe disks/spheres.
 - Right-handed Z-up `OrbitCamera` with `Top`/`Bottom`/`Iso`/`Front`/focus presets and NDC-exact ray casting for BVH picking.
 
+### `raptor-app` — Desktop Workspace, Graphs & Editable JSON Presets (`feat/raptor-app`)
+- **Cancellable Multithreaded `JobManager`:** KiCad loading, 3D assembly, grid rasterization, and GPU/CPU solves run off the UI thread with live progress bar and instant **Cancel (`Esc`)**.
+- **Explorer Left Panel:** Searchable Layers (with color swatches and visibility toggles), Probes (add/delete, color picker synced to graphs, radius slider, `LayerDisk` / `Sphere3D`, reduction mode), Hotpaths (click to zoom directly to critical bottleneck traces/vias), Components (model source badges), and Nets.
+- **Right Side Menu:**
+  - **Time Graphs Tab:** Color-coded `egui_plot` curves synchronized with 3D probes, interactive legend, field selector (`Temperature °C`, `Voltage V`, `Voltage Drop mV`, `Current Density A/mm²`, `Power Density mW/mm³`), LTTB downsampling, live numeric readouts, and **Export CSV**.
+  - **Inspector Tab:** Full CAD properties, editable component TDP Watts, editable net voltage sources / current loads, and live simulation metrics.
+- **Floating Heatmap Colorbar Legend:** Shown over the 3D viewport whenever a simulation overlay is active, with automatic Board Ghost Mode.
+- **Preferences & Presets Modal (`raptor_presets.json`):**
+  - Stored portably next to the executable (`<exe_dir>/raptor_presets.json`) when writable, automatically falling back to `%APPDATA%\RaptorPcbSim\raptor_presets.json`.
+  - **Theme & Colors Tab:** Built-in schemas (`Material Dark Purple`, `Obsidian Violet`, `Midnight Teal`, `High Contrast Dark`) plus individual color pickers for every UI, viewport, and PCB layer token — all saved as human-readable hex strings with live hot-reload.
+  - **JSON Presets Tab:** Save/Load/Delete named presets, Import/Export JSON, **Reload JSON from Disk**, Reset Defaults.
+  - **Compute & Solver Tab:** Auto GPU→CPU / Force GPU / Force CPU, VRAM cap %, grid resolution, thermal environment, 2-way coupling, KiCad 10 3D library search paths.
+
+## Editable JSON Color Schema Example (`raptor_presets.json`)
+
+Every field inside `ui_colors` supports partial overrides (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`):
+
+```json
+{
+  "schema_version": 1,
+  "active_theme_name": "Material Dark Purple",
+  "ui_colors": {
+    "bg_primary": "#121216",
+    "bg_panel": "#1B1A22",
+    "bg_card": "#24222E",
+    "accent_primary": "#BB86FC",
+    "accent_active": "#9C6ADE",
+    "accent_secondary": "#D0BCFF",
+    "selection_bg": "#4A356B",
+    "text_primary": "#EDEAF6"
+  }
+}
+```
+
 ## Workspace Layout
 
 | Crate | Responsibility |
