@@ -1063,142 +1063,201 @@ fn postprocess_ir_drop(
     let mut power_density_mw_mm3 = vec![0.0f32; n];
 
     // Parallel per-row computation of ΔV, J, Joule power, and power density via Rayon.
-    let (max_drop_mv, max_j, total_joule_w, element_metrics, mut candidates) = voltage_drop_mv
-        .par_chunks_mut(nx)
-        .zip(current_density_a_mm2.par_chunks_mut(nx))
-        .zip(joule_power_w.par_chunks_mut(nx))
-        .zip(power_density_mw_mm3.par_chunks_mut(nx))
-        .enumerate()
-        .fold(
-            || {
-                (
-                    0.0f32,
-                    0.0f32,
-                    0.0f64,
-                    HashMap::<ElementId, ElementMetrics>::new(),
-                    Vec::<(usize, f32)>::new(),
-                )
-            },
-            |(mut l_max_drop, mut l_max_j, mut l_total_p, mut l_metrics, mut l_cands),
-             (row_global, (((drop_row, j_row), p_row), pd_row))| {
-                let l = row_global / ny;
-                let y = row_global % ny;
-                let base = l * plane + y * nx;
+    let (max_drop_mv, max_j, total_joule_w, mut element_metrics, trace_j_accum, mut candidates) =
+        voltage_drop_mv
+            .par_chunks_mut(nx)
+            .zip(current_density_a_mm2.par_chunks_mut(nx))
+            .zip(joule_power_w.par_chunks_mut(nx))
+            .zip(power_density_mw_mm3.par_chunks_mut(nx))
+            .enumerate()
+            .fold(
+                || {
+                    (
+                        0.0f32,
+                        0.0f32,
+                        0.0f64,
+                        HashMap::<ElementId, ElementMetrics>::new(),
+                        HashMap::<ElementId, (f64, u32)>::new(),
+                        Vec::<(usize, f32)>::new(),
+                    )
+                },
+                |(
+                    mut l_max_drop,
+                    mut l_max_j,
+                    mut l_total_p,
+                    mut l_metrics,
+                    mut l_trace_j,
+                    mut l_cands,
+                ),
+                 (row_global, (((drop_row, j_row), p_row), pd_row))| {
+                    let l = row_global / ny;
+                    let y = row_global % ny;
+                    let base = l * plane + y * nx;
 
-                for x in 0..nx {
-                    let idx = base + x;
-                    if grid.copper_mask[idx] == 0 {
-                        continue;
-                    }
-                    let my_net = grid.net_id[idx];
-                    if my_net == 0 {
-                        continue;
-                    }
-                    let v_c = voltage[idx];
-                    let drop = if let Some(&v_src) = net_src_v.get(&my_net) {
-                        let d = (v_src - v_c).abs() * 1000.0;
-                        drop_row[x] = d;
-                        l_max_drop = l_max_drop.max(d);
-                        d
-                    } else {
-                        0.0
-                    };
+                    for x in 0..nx {
+                        let idx = base + x;
+                        if grid.copper_mask[idx] == 0 {
+                            continue;
+                        }
+                        let my_net = grid.net_id[idx];
+                        if my_net == 0 {
+                            continue;
+                        }
+                        let v_c = voltage[idx];
+                        let drop = if let Some(&v_src) = net_src_v.get(&my_net) {
+                            let d = (v_src - v_c).abs() * 1000.0;
+                            drop_row[x] = d;
+                            l_max_drop = l_max_drop.max(d);
+                            d
+                        } else {
+                            0.0
+                        };
 
-                    let g_c = g_eff[idx];
-                    let cu_t = grid.cu_thickness_m[idx].max(1e-6);
-                    let mut i_x = 0.0f32;
-                    let mut i_y = 0.0f32;
-                    let mut p_joule = 0.0f32;
+                        let g_c = g_eff[idx];
+                        let cu_t = grid.cu_thickness_m[idx].max(1e-6);
+                        let mut i_x = 0.0f32;
+                        let mut i_y = 0.0f32;
+                        let mut p_joule = 0.0f32;
 
-                    let mut eval_edge = |nb: usize, is_x: bool, sign: f32| {
-                        if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
-                            let g_n = g_eff[nb];
-                            let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
-                            let dv = v_c - voltage[nb];
-                            let i_edge = g_edge * dv;
-                            p_joule += 0.5 * g_edge * dv * dv;
-                            if is_x {
-                                i_x += 0.5 * sign * i_edge;
-                            } else {
-                                i_y += 0.5 * sign * i_edge;
+                        let mut eval_edge = |nb: usize, is_x: bool, sign: f32| {
+                            if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
+                                let g_n = g_eff[nb];
+                                let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
+                                let dv = v_c - voltage[nb];
+                                let i_edge = g_edge * dv;
+                                p_joule += 0.5 * g_edge * dv * dv;
+                                if is_x {
+                                    i_x += 0.5 * sign * i_edge;
+                                } else {
+                                    i_y += 0.5 * sign * i_edge;
+                                }
+                            }
+                        };
+
+                        if x > 0 {
+                            eval_edge(idx - 1, true, -1.0);
+                        }
+                        if x + 1 < nx {
+                            eval_edge(idx + 1, true, 1.0);
+                        }
+                        if y > 0 {
+                            eval_edge(idx - nx, false, -1.0);
+                        }
+                        if y + 1 < ny {
+                            eval_edge(idx + nx, false, 1.0);
+                        }
+
+                        let vs = csr.offset[idx] as usize;
+                        let vc = csr.count[idx] as usize;
+                        for entry in &csr.entries[vs..vs + vc] {
+                            let nb = entry.neighbor as usize;
+                            if grid.net_id[nb] == my_net {
+                                let dv = v_c - voltage[nb];
+                                p_joule += 0.5 * entry.g_elec * dv * dv;
                             }
                         }
-                    };
 
-                    if x > 0 {
-                        eval_edge(idx - 1, true, -1.0);
-                    }
-                    if x + 1 < nx {
-                        eval_edge(idx + 1, true, 1.0);
-                    }
-                    if y > 0 {
-                        eval_edge(idx - nx, false, -1.0);
-                    }
-                    if y + 1 < ny {
-                        eval_edge(idx + nx, false, 1.0);
-                    }
+                        let i_mag = (i_x * i_x + i_y * i_y).sqrt();
+                        let area_mm2 = (dx * cu_t) * 1e6;
+                        let j_a_mm2 = i_mag / area_mm2.max(1e-6);
 
-                    let vs = csr.offset[idx] as usize;
-                    let vc = csr.count[idx] as usize;
-                    for entry in &csr.entries[vs..vs + vc] {
-                        let nb = entry.neighbor as usize;
-                        if grid.net_id[nb] == my_net {
-                            let dv = v_c - voltage[nb];
-                            p_joule += 0.5 * entry.g_elec * dv * dv;
+                        j_row[x] = j_a_mm2;
+                        p_row[x] = p_joule;
+                        let vol_mm3 = (dx * dx * cu_t) * 1e9;
+                        pd_row[x] = (p_joule * 1000.0) / vol_mm3.max(1e-9);
+                        l_max_j = l_max_j.max(j_a_mm2);
+                        l_total_p += p_joule as f64;
+
+                        if j_a_mm2 > 1.0 {
+                            l_cands.push((idx, j_a_mm2));
+                        }
+                        if let Some(eid) = grid.owner_element[idx] {
+                            let entry = l_metrics.entry(eid).or_default();
+                            entry.voltage_v = Some(v_c);
+                            entry.voltage_drop_mv =
+                                Some(entry.voltage_drop_mv.unwrap_or(0.0).max(drop));
+                            entry.current_density_a_mm2 =
+                                Some(entry.current_density_a_mm2.unwrap_or(0.0).max(j_a_mm2));
+                            entry.power_loss_mw =
+                                Some(entry.power_loss_mw.unwrap_or(0.0) + p_joule * 1000.0);
+                            if matches!(eid, ElementId::Segment(_) | ElementId::Arc(_)) {
+                                let acc = l_trace_j.entry(eid).or_insert((0.0, 0));
+                                acc.0 += j_a_mm2 as f64;
+                                acc.1 += 1;
+                            }
                         }
                     }
 
-                    let i_mag = (i_x * i_x + i_y * i_y).sqrt();
-                    let area_mm2 = (dx * cu_t) * 1e6;
-                    let j_a_mm2 = i_mag / area_mm2.max(1e-6);
+                    (
+                        l_max_drop,
+                        l_max_j,
+                        l_total_p,
+                        l_metrics,
+                        l_trace_j,
+                        l_cands,
+                    )
+                },
+            )
+            .reduce(
+                || {
+                    (
+                        0.0f32,
+                        0.0f32,
+                        0.0f64,
+                        HashMap::new(),
+                        HashMap::new(),
+                        Vec::new(),
+                    )
+                },
+                |(d1, j1, p1, mut m1, mut tj1, mut c1), (d2, j2, p2, m2, tj2, mut c2)| {
+                    for (eid, e2) in m2 {
+                        let e1 = m1.entry(eid).or_default();
+                        if e2.voltage_v.is_some() {
+                            e1.voltage_v = e2.voltage_v;
+                        }
+                        if let Some(vd) = e2.voltage_drop_mv {
+                            e1.voltage_drop_mv = Some(e1.voltage_drop_mv.unwrap_or(0.0).max(vd));
+                        }
+                        if let Some(jd) = e2.current_density_a_mm2 {
+                            e1.current_density_a_mm2 =
+                                Some(e1.current_density_a_mm2.unwrap_or(0.0).max(jd));
+                        }
+                        if let Some(pmw) = e2.power_loss_mw {
+                            e1.power_loss_mw = Some(e1.power_loss_mw.unwrap_or(0.0) + pmw);
+                        }
+                    }
+                    for (eid, (js, jc)) in tj2 {
+                        let acc = tj1.entry(eid).or_insert((0.0, 0));
+                        acc.0 += js;
+                        acc.1 += jc;
+                    }
+                    c1.append(&mut c2);
+                    (d1.max(d2), j1.max(j2), p1 + p2, m1, tj1, c1)
+                },
+            );
 
-                    j_row[x] = j_a_mm2;
-                    p_row[x] = p_joule;
-                    let vol_mm3 = (dx * dx * cu_t) * 1e9;
-                    pd_row[x] = (p_joule * 1000.0) / vol_mm3.max(1e-9);
-                    l_max_j = l_max_j.max(j_a_mm2);
-                    l_total_p += p_joule as f64;
-
-                    if j_a_mm2 > 1.0 {
-                        l_cands.push((idx, j_a_mm2));
-                    }
-                    if let Some(eid) = grid.owner_element[idx] {
-                        let entry = l_metrics.entry(eid).or_default();
-                        entry.voltage_v = Some(v_c);
-                        entry.voltage_drop_mv = Some(entry.voltage_drop_mv.unwrap_or(0.0).max(drop));
-                        entry.current_density_a_mm2 =
-                            Some(entry.current_density_a_mm2.unwrap_or(0.0).max(j_a_mm2));
-                        entry.power_loss_mw =
-                            Some(entry.power_loss_mw.unwrap_or(0.0) + p_joule * 1000.0);
-                    }
-                }
-
-                (l_max_drop, l_max_j, l_total_p, l_metrics, l_cands)
-            },
-        )
-        .reduce(
-            || (0.0f32, 0.0f32, 0.0f64, HashMap::new(), Vec::new()),
-            |(d1, j1, p1, mut m1, mut c1), (d2, j2, p2, m2, mut c2)| {
-                for (eid, e2) in m2 {
-                    let e1 = m1.entry(eid).or_default();
-                    if e2.voltage_v.is_some() {
-                        e1.voltage_v = e2.voltage_v;
-                    }
-                    if let Some(vd) = e2.voltage_drop_mv {
-                        e1.voltage_drop_mv = Some(e1.voltage_drop_mv.unwrap_or(0.0).max(vd));
-                    }
-                    if let Some(jd) = e2.current_density_a_mm2 {
-                        e1.current_density_a_mm2 =
-                            Some(e1.current_density_a_mm2.unwrap_or(0.0).max(jd));
-                    }
-                    if let Some(pmw) = e2.power_loss_mw {
-                        e1.power_loss_mw = Some(e1.power_loss_mw.unwrap_or(0.0) + pmw);
-                    }
-                }
-                c1.append(&mut c2);
-                (d1.max(d2), j1.max(j2), p1 + p2, m1, c1)
-            },
-        );
+    // Populate per-trace / per-arc total current [A] = mean(J) * cross_section_mm2.
+    for (eid, (j_sum, j_cnt)) in trace_j_accum {
+        if j_cnt > 0
+            && let Some(&area_mm2) = grid.trace_cross_section_mm2.get(&eid)
+        {
+            let j_avg = (j_sum / j_cnt as f64) as f32;
+            element_metrics.entry(eid).or_default().current_a = Some(j_avg * area_mm2);
+        }
+    }
+    // Populate per-via vertical current [A] from via barrel conductance * |ΔV|.
+    for vl in &grid.via_links {
+        if vl.via_id == 0 {
+            continue;
+        }
+        let a = vl.cell_a as usize;
+        let b = vl.cell_b as usize;
+        if grid.net_id[a] != 0 && grid.net_id[a] == grid.net_id[b] {
+            let i_via = vl.g_elec_s * (voltage[a] - voltage[b]).abs();
+            let entry = element_metrics.entry(ElementId::Via(vl.via_id)).or_default();
+            entry.current_a = Some(entry.current_a.unwrap_or(0.0).max(i_via));
+        }
+    }
 
     candidates.par_sort_unstable_by(|a, b| {
         b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)

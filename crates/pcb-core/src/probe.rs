@@ -82,6 +82,16 @@ impl FieldQuantity {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            FieldQuantity::TemperatureC => "Temp",
+            FieldQuantity::VoltageV => "Voltage",
+            FieldQuantity::VoltageDropMv => "ΔV Drop",
+            FieldQuantity::CurrentDensityAMm2 => "Current",
+            FieldQuantity::PowerDensityMwMm3 => "Power",
+        }
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             FieldQuantity::TemperatureC => "°C",

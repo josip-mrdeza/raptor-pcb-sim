@@ -260,18 +260,18 @@ pub fn build_board_meshes(
         }
     }
 
-    // 3. Per-copper-layer meshes for traces, arcs, and pads.
-    let mut cu_meshes: BTreeMap<String, MeshData> = BTreeMap::new();
-    for l in project.stackup.copper_layers() {
-        cu_meshes.insert(l.name.clone(), MeshData::default());
-    }
+    // 3. Per-(copper-layer, net_id) meshes for traces, arcs, and pads so any power rail/net
+    // can be highlighted instantaneously in 3D without rebuilding geometry.
+    let mut cu_meshes: BTreeMap<(String, u32), MeshData> = BTreeMap::new();
 
     // Trace segments (watertight stadium capsule, strictly outward normals, micro Z-stagger)
     cancel.check()?;
     for seg in &project.segments {
         let (z0, z1) = trace_z_span_for(&seg.layer_name, seg.id);
         let color = colors.layer_color(&seg.layer_name).to_rgba_f32();
-        let mesh = cu_meshes.entry(seg.layer_name.clone()).or_default();
+        let mesh = cu_meshes
+            .entry((seg.layer_name.clone(), seg.net_id))
+            .or_default();
         push_trace_capsule(mesh, seg.start_mm, seg.end_mm, seg.width_mm, z0, z1, color);
 
         let hw = seg.width_mm * 0.5 + 0.08;
@@ -295,7 +295,9 @@ pub fn build_board_meshes(
     for arc in &project.arcs {
         let (z0, z1) = trace_z_span_for(&arc.layer_name, arc.id.wrapping_add(10_000));
         let color = colors.layer_color(&arc.layer_name).to_rgba_f32();
-        let mesh = cu_meshes.entry(arc.layer_name.clone()).or_default();
+        let mesh = cu_meshes
+            .entry((arc.layer_name.clone(), arc.net_id))
+            .or_default();
         let pts = discretize_arc_3pt(arc.start_mm, arc.mid_mm, arc.end_mm, 16);
         let mut mn = [f32::INFINITY; 2];
         let mut mx = [f32::NEG_INFINITY; 2];
@@ -349,7 +351,7 @@ pub fn build_board_meshes(
             let (z0, z1) = pad_z_span_for(lname);
             p_z0 = p_z0.min(z0);
             p_z1 = p_z1.max(z1);
-            let mesh = cu_meshes.entry(lname.clone()).or_default();
+            let mesh = cu_meshes.entry((lname.clone(), pad.net_id)).or_default();
             match pad.shape {
                 PadShape::Circle => {
                     let r = hx.min(hy);
@@ -407,7 +409,9 @@ pub fn build_board_meshes(
                 .unwrap_or_else(|| hx.min(hy) * 0.5)
                 .max(0.12);
             let outer_r = (drill_r + 0.08).min(hx.min(hy));
-            let barrel_mesh = cu_meshes.entry("F.Cu".to_string()).or_default();
+            let barrel_mesh = cu_meshes
+                .entry(("F.Cu".to_string(), pad.net_id))
+                .or_default();
             barrel_mesh.push_annular_ring(
                 pad.pos_mm[0],
                 pad.pos_mm[1],
@@ -449,8 +453,8 @@ pub fn build_board_meshes(
         }
     }
 
-    // 4. Vias (24-segment annular copper barrel + dark drill bore caps at ±0.001)
-    let mut via_mesh = MeshData::default();
+    // 4. Vias grouped by net_id (24-segment annular copper barrel + dark drill bore caps at ±0.001)
+    let mut via_meshes: BTreeMap<u32, MeshData> = BTreeMap::new();
     let via_color = [0.85, 0.72, 0.36, 1.0];
     for via in &project.vias {
         let z_a = trace_z_span_for(&via.start_layer, 0);
@@ -459,6 +463,7 @@ pub fn build_board_meshes(
         let z1 = z_a.1.max(z_b.1) + 0.004;
         let r_out = (via.size_mm * 0.5).max(0.15);
         let r_in = (via.drill_mm * 0.5).clamp(0.06, r_out * 0.85);
+        let via_mesh = via_meshes.entry(via.net_id).or_default();
         via_mesh.push_annular_ring(via.pos_mm[0], via.pos_mm[1], z0, z1, r_in, r_out, 24, via_color);
         via_mesh.push_cylinder(via.pos_mm[0], via.pos_mm[1], z1 - 0.002, z1 + 0.001, r_in, 20, drill_color);
         via_mesh.push_cylinder(via.pos_mm[0], via.pos_mm[1], z0 - 0.001, z0 + 0.002, r_in, 20, drill_color);
@@ -469,23 +474,29 @@ pub fn build_board_meshes(
         ));
     }
 
-    for (name, mesh) in cu_meshes {
+    for ((name, nid), mesh) in cu_meshes {
+        if mesh.is_empty() {
+            continue;
+        }
         layer_meshes.push(LayerMesh {
             layer_name: name,
             is_substrate: false,
             is_copper: true,
             zone_id: None,
-            net_id: None,
+            net_id: (nid != 0).then_some(nid),
             mesh,
         });
     }
-    if !via_mesh.is_empty() {
+    for (nid, via_mesh) in via_meshes {
+        if via_mesh.is_empty() {
+            continue;
+        }
         layer_meshes.push(LayerMesh {
             layer_name: "Vias".to_string(),
             is_substrate: false,
             is_copper: true,
             zone_id: None,
-            net_id: None,
+            net_id: (nid != 0).then_some(nid),
             mesh: via_mesh,
         });
     }

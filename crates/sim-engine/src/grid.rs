@@ -53,6 +53,8 @@ pub struct SimGrid {
     /// Per-layer dielectric background thickness [m] assigned to thermal mass & FR-4 conduction.
     pub layer_fr4_thickness_m: Vec<f32>,
     pub via_links: Vec<ViaLink>,
+    /// Effective cross-sectional area [mm²] (`max(width_mm, 1.1*cell_mm) * cu_t_mm`) for traces & arcs.
+    pub trace_cross_section_mm2: std::collections::HashMap<ElementId, f32>,
     pub boundaries: BoundaryNodeLists,
     pub warnings: Vec<String>,
     /// Base copper conductivity at 20 °C [S/m].
@@ -590,6 +592,27 @@ impl SimGrid {
             }
         }
 
+        // Precompute effective trace/arc cross-sectional areas [mm²] for accurate per-trace current [A].
+        let mut trace_cross_section_mm2 =
+            std::collections::HashMap::with_capacity(project.segments.len() + project.arcs.len());
+        let layer_cu_mm = |lname: &str| -> f32 {
+            project
+                .stackup
+                .copper_layer_by_name(lname)
+                .map(|cl| cl.thickness_mm.max(0.015))
+                .unwrap_or(0.035)
+        };
+        for seg in &project.segments {
+            let w_eff = seg.width_mm.max(cell_mm * 1.1);
+            trace_cross_section_mm2
+                .insert(ElementId::Segment(seg.id), w_eff * layer_cu_mm(&seg.layer_name));
+        }
+        for arc in &project.arcs {
+            let w_eff = arc.width_mm.max(cell_mm * 1.1);
+            trace_cross_section_mm2
+                .insert(ElementId::Arc(arc.id), w_eff * layer_cu_mm(&arc.layer_name));
+        }
+
         Ok(Self {
             nx,
             ny,
@@ -606,6 +629,7 @@ impl SimGrid {
             owner_element,
             layer_fr4_thickness_m,
             via_links,
+            trace_cross_section_mm2,
             boundaries,
             warnings,
             sigma_cu_20: cu.electrical_conductivity_s_m as f32,

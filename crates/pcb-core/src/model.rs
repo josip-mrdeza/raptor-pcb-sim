@@ -178,6 +178,78 @@ pub enum NetClassHint {
     Signal,
 }
 
+/// High-level power-rail highlight categories for quick 3D viewport rail inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PowerLabelCategory {
+    Gnd,
+    V3v3,
+    V5v,
+    V12v,
+    OtherPower,
+}
+
+impl PowerLabelCategory {
+    pub const ALL: &'static [PowerLabelCategory] = &[
+        PowerLabelCategory::Gnd,
+        PowerLabelCategory::V3v3,
+        PowerLabelCategory::V5v,
+        PowerLabelCategory::V12v,
+        PowerLabelCategory::OtherPower,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerLabelCategory::Gnd => "GND",
+            PowerLabelCategory::V3v3 => "3V3",
+            PowerLabelCategory::V5v => "5V",
+            PowerLabelCategory::V12v => "12V",
+            PowerLabelCategory::OtherPower => "Other",
+        }
+    }
+
+    pub fn color_rgba(self) -> [f32; 4] {
+        match self {
+            PowerLabelCategory::Gnd => [0.22, 0.74, 0.97, 1.0],        // Cyan-Blue #38BDF8
+            PowerLabelCategory::V3v3 => [0.20, 0.83, 0.60, 1.0],       // Emerald #34D399
+            PowerLabelCategory::V5v => [0.98, 0.75, 0.14, 1.0],        // Amber-Gold #FBBF24
+            PowerLabelCategory::V12v => [0.98, 0.44, 0.52, 1.0],       // Coral-Red #FB7185
+            PowerLabelCategory::OtherPower => [0.75, 0.52, 0.99, 1.0], // Violet #C084FC
+        }
+    }
+
+    pub fn color_rgb_u8(self) -> [u8; 3] {
+        let c = self.color_rgba();
+        [
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8,
+        ]
+    }
+}
+
+/// Classifies a net into a `PowerLabelCategory` (`GND`, `3V3`, `5V`, `12V`, `Other`),
+/// returning `None` for non-power signal nets.
+pub fn classify_power_label(
+    net_name: &str,
+    hint: NetClassHint,
+    voltage_override: Option<f32>,
+) -> Option<PowerLabelCategory> {
+    if hint == NetClassHint::Ground {
+        return Some(PowerLabelCategory::Gnd);
+    }
+    if hint != NetClassHint::Power && voltage_override.is_none() {
+        return None;
+    }
+    let v = voltage_override.or_else(|| guess_rail_voltage(net_name));
+    match v {
+        Some(v) if v.abs() < 0.05 => Some(PowerLabelCategory::Gnd),
+        Some(v) if (v - 3.3).abs() <= 0.35 => Some(PowerLabelCategory::V3v3),
+        Some(v) if (v - 5.0).abs() <= 0.55 => Some(PowerLabelCategory::V5v),
+        Some(v) if (v - 12.0).abs() <= 1.5 => Some(PowerLabelCategory::V12v),
+        _ => Some(PowerLabelCategory::OtherPower),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Net {
     pub id: u32,
@@ -672,5 +744,46 @@ mod tests {
         };
         assert!((z.area_mm2() - 50.0).abs() < 1e-3);
         assert_eq!(z.center_mm(), [5.0, 2.5]);
+    }
+
+    #[test]
+    fn test_classify_power_label_categories() {
+        assert_eq!(
+            classify_power_label("GND", NetClassHint::Ground, None),
+            Some(PowerLabelCategory::Gnd)
+        );
+        assert_eq!(
+            classify_power_label("/Power/AGND", NetClassHint::Ground, None),
+            Some(PowerLabelCategory::Gnd)
+        );
+        assert_eq!(
+            classify_power_label("+3V3", NetClassHint::Power, None),
+            Some(PowerLabelCategory::V3v3)
+        );
+        assert_eq!(
+            classify_power_label("VDD_3.3V", NetClassHint::Power, None),
+            Some(PowerLabelCategory::V3v3)
+        );
+        assert_eq!(
+            classify_power_label("+5V", NetClassHint::Power, None),
+            Some(PowerLabelCategory::V5v)
+        );
+        assert_eq!(
+            classify_power_label("VBUS", NetClassHint::Power, None),
+            Some(PowerLabelCategory::V5v)
+        );
+        assert_eq!(
+            classify_power_label("+12V", NetClassHint::Power, None),
+            Some(PowerLabelCategory::V12v)
+        );
+        assert_eq!(
+            classify_power_label("+VIN_30V", NetClassHint::Power, None),
+            Some(PowerLabelCategory::OtherPower)
+        );
+        assert_eq!(
+            classify_power_label("+BATT", NetClassHint::Power, Some(16.8)),
+            Some(PowerLabelCategory::OtherPower)
+        );
+        assert_eq!(classify_power_label("SPI_CLK", NetClassHint::Signal, None), None);
     }
 }
