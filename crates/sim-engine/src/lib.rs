@@ -11,6 +11,7 @@ pub mod grid;
 pub mod ir_drop;
 pub mod probe_eval;
 pub mod registry;
+pub mod thermal;
 
 pub use backend::{
     BackendKind, ComputeCapabilities, ComputeContext, VramBudget, WgpuComputeContext,
@@ -19,6 +20,7 @@ pub use grid::{BoundaryNodeLists, SimGrid, ViaLink};
 pub use ir_drop::{HotpathReport, IrDropConfig, IrDropResult, solve_ir_drop};
 pub use probe_eval::evaluate_probes;
 pub use registry::{SolverId, SolverMeta, all_solvers};
+pub use thermal::{SimFrameSnapshot, ThermalConfig, ThermalResult, solve_coupled_thermal};
 
 use thiserror::Error;
 

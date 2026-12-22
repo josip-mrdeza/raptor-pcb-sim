@@ -37,6 +37,7 @@ GPU-accelerated **KiCad 10** 3D PCB multiphysics simulator written in Rust.
 - Parallel 2.5D multi-layer PCB rasterizer (`SimGrid`) preserving copper layer Z positions, sub-grid trace width scaling, hollow plated via barrel conductance, and boundary condition / TDP mapping.
 - Strict radius-filtered `evaluate_probes` supporting `LayerDisk` (no cross-layer bleed) and `Sphere3D`, bilinear sub-cell interpolation, and `PeakMax`/`Mean`/`Min`/`RMS`/`IntegralFlux` reductions.
 - **2.5D Multi-Layer DC IR Drop, Current Density & Hotpath Solver (`ir_drop.wgsl` + `ir_drop.rs`):** Race-free 2-pass Red-Black SOR on `wgpu` WGSL (time-sliced `<= 64` sweeps/submit) with identical Rayon CPU parity (`max_rel_diff < 1e-3` on RTX 4050), analytical straight-trace resistance accuracy `< 1.5%`, exact Joule power computation, and ranked bottleneck hotpaths linked to owning `ElementId`s.
+- **Coupled Transient Thermal Solver (`thermal.wgsl` + `thermal.rs`):** Race-free ping-pong explicit finite-volume heat solver with anisotropic Cu/FR-4 conduction, thermal via links, convection + Stefan-Boltzmann radiation, automatic CFL-safe timestepping, optional 2-way electro-thermal `σ(T)` feedback, analytical steady-state cooling accuracy `< 1%`, RTX 4050 GPU/CPU parity `< 1e-3`, streaming `SimFrameSnapshot` telemetry, and immediate cooperative cancellation.
 
 ## Workspace Layout
 

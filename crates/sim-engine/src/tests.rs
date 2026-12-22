@@ -290,3 +290,178 @@ fn test_ir_drop_identifies_bottleneck_hotpath() {
     assert!(res.max_j_a_mm2 > 10.0, "expected high current density in narrow trace");
     assert!(!res.hotpaths.is_empty(), "expected hotpath report");
 }
+
+#[test]
+fn test_thermal_steady_state_analytical_cooling() {
+    // Uniform 4x4 single-layer FR-4 slab heated with P = 0.64 W total, radiation = 0,
+    // h_top = h_bottom = 20 W/(m²·K), T_amb = 25 °C.
+    // Total cooled area = 2 * (4*4*1mm²) = 32e-6 m²? Use 10 mm cells so T_ss stays realistic:
+    // area_top = 4*4*(10mm)² = 1600 mm² = 1.6e-3 m², both sides = 3.2e-3 m².
+    // T_ss = T_amb + P / (h_total * A_total) = 25 + 1.6 / (20 * 3.2e-3) = 50.0 °C!
+    let nx = 4usize;
+    let ny = 4usize;
+    let n = nx * ny;
+    let dx_mm = 10.0f32;
+    let dx_m = dx_mm * 1e-3;
+    let total_power_w = 1.6f32;
+    let h = 20.0f32;
+    let t_amb = 25.0f32;
+
+    let grid = SimGrid {
+        nx,
+        ny,
+        num_layers: 1,
+        origin_mm: [0.0, 0.0],
+        cell_size_mm: dx_mm,
+        cell_size_m: dx_m,
+        layer_z_mm: vec![0.8],
+        layer_names: vec!["F.Cu".into()],
+        dz_m: Vec::new(),
+        copper_mask: vec![0u8; n],
+        net_id: vec![0u32; n],
+        cu_thickness_m: vec![0.0; n],
+        owner_element: vec![None; n],
+        layer_fr4_thickness_m: vec![0.4e-3], // low thermal mass so it reaches steady state quickly
+        via_links: Vec::new(),
+        boundaries: crate::grid::BoundaryNodeLists {
+            dirichlet_cells: Vec::new(),
+            current_injections: Vec::new(),
+            component_power_w: vec![total_power_w / n as f32; n],
+        },
+        warnings: Vec::new(),
+        sigma_cu_20: 5.96e7,
+        alpha_cu: 0.00393,
+        k_cu: 385.0,
+        rho_cp_cu: 8960.0 * 385.0,
+        k_fr4_xy: 1.0,
+        k_fr4_z: 0.3,
+        rho_cp_fr4: 1850.0 * 1100.0,
+    };
+
+    let cfg = crate::ThermalConfig {
+        env: pcb_core::ThermalEnvironment {
+            ambient_c: t_amb,
+            h_top_w_m2k: h,
+            h_bottom_w_m2k: h,
+            emissivity: 0.0, // isolate pure convection for exact analytical formula
+            forced_airflow_ms: 0.0,
+            duration_s: 250.0,
+            enable_electro_thermal_coupling: false,
+            coupling_interval_s: 10.0,
+        },
+        sample_interval_s: 25.0,
+        thermal_only: true,
+        ..Default::default()
+    };
+
+    let ctx = crate::ComputeContext::cpu_only();
+    let res = crate::solve_coupled_thermal(&ctx, &grid, &cfg, &[], None, &CancellationToken::new())
+        .expect("thermal analytical solve");
+
+    let expected_t = t_amb + total_power_w / (2.0 * h * (n as f32 * dx_m * dx_m));
+    let avg_t = res.final_temp_c.iter().sum::<f32>() / n as f32;
+    let rel_err = (avg_t - expected_t).abs() / expected_t;
+    assert!(
+        rel_err < 0.01,
+        "thermal steady state mismatch: expected {expected_t:.3} °C, got {avg_t:.3} °C (rel_err={rel_err:.4})"
+    );
+}
+
+#[test]
+fn test_thermal_gpu_wgpu_matches_cpu_rayon_parity() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        1.0,
+        budget,
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+
+    let cfg = crate::ThermalConfig {
+        env: pcb_core::ThermalEnvironment {
+            duration_s: 8.0,
+            enable_electro_thermal_coupling: false,
+            ..Default::default()
+        },
+        sample_interval_s: 2.0,
+        thermal_only: true,
+        ..Default::default()
+    };
+
+    let cpu_ctx = crate::ComputeContext::cpu_only();
+    let cpu_res = crate::solve_coupled_thermal(&cpu_ctx, &grid, &cfg, &[], None, &CancellationToken::new())
+        .expect("cpu thermal");
+
+    let gpu_ctx = crate::ComputeContext::init(pcb_core::ComputeBackendPref::AutoGpuThenCpu);
+    if !gpu_ctx.is_gpu() {
+        eprintln!("Skipping thermal GPU parity assertion: no GPU adapter");
+        return;
+    }
+
+    let gpu_res = crate::solve_coupled_thermal(&gpu_ctx, &grid, &cfg, &[], None, &CancellationToken::new())
+        .expect("gpu thermal");
+    assert!(gpu_res.used_gpu);
+    assert!(gpu_res.max_temp_c > cfg.env.ambient_c + 1.0);
+
+    let mut max_rel = 0.0f32;
+    for (&a, &b) in cpu_res.final_temp_c.iter().zip(gpu_res.final_temp_c.iter()) {
+        max_rel = max_rel.max((a - b).abs() / a.abs().max(1.0));
+    }
+    assert!(
+        max_rel < 1e-3,
+        "GPU vs CPU thermal parity failed: max_rel_diff={max_rel:.6}"
+    );
+}
+
+#[test]
+fn test_solver_cancellation_no_hang() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/buck_regulator_demo.kicad_pcb");
+    let project =
+        kicad_io::parse_kicad_pcb_file(&pcb_path, &CancellationToken::new()).expect("parse demo");
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let grid = SimGrid::build(
+        &project,
+        &MaterialLibrary::default_engineering(),
+        0.5,
+        budget,
+        &CancellationToken::new(),
+    )
+    .expect("build grid");
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cancel_trigger.cancel();
+    });
+
+    let start = std::time::Instant::now();
+    let ctx = crate::ComputeContext::cpu_only();
+    let cfg = crate::ThermalConfig {
+        env: pcb_core::ThermalEnvironment {
+            duration_s: 300.0,
+            ..Default::default()
+        },
+        thermal_only: true,
+        gpu_substep_batch: 16,
+        ..Default::default()
+    };
+    let res = crate::solve_coupled_thermal(&ctx, &grid, &cfg, &[], None, &cancel);
+    assert!(matches!(res, Err(crate::SimError::Cancelled)));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "cancellation took too long: {:?}",
+        start.elapsed()
+    );
+}
