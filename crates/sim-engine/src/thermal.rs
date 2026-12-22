@@ -592,20 +592,34 @@ pub fn solve_coupled_thermal_with_mna(
     cancel.check()?;
     let mut mna_res = crate::mna::solve_transient_mna(project, mna_cfg, cancel)?;
 
-    // Build an updated boundary power copy augmenting unset manual TDP with MNA RMS losses.
+    // Build an updated boundary copy:
+    // 1. Augment unset manual TDP with MNA RMS losses.
+    // 2. Drive passively-fed nets (without explicit VoltageSource) from MNA pad voltages & currents.
     let mut grid_for_solve = grid.clone();
+    let plane = grid_for_solve.nx * grid_for_solve.ny;
+    let pad_cell_of = |pad: &pcb_core::Pad| -> Option<u32> {
+        let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
+            .floor() as isize;
+        let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
+            .floor() as isize;
+        if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
+            let l = pad
+                .layers
+                .iter()
+                .find_map(|ln| grid_for_solve.layer_names.iter().position(|n| n == ln))
+                .unwrap_or(0);
+            Some((l * plane + cy as usize * grid_for_solve.nx + cx as usize) as u32)
+        } else {
+            None
+        }
+    };
+
     if !mna_res.component_power_w.is_empty() {
-        let plane = grid_for_solve.nx * grid_for_solve.ny;
         let mut comp_cell_counts: HashMap<u32, usize> = HashMap::new();
         for pad in &project.pads {
-            if !mna_res.component_power_w.contains_key(&pad.footprint_id) {
-                continue;
-            }
-            let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
-                .floor() as isize;
-            let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
-                .floor() as isize;
-            if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
+            if mna_res.component_power_w.contains_key(&pad.footprint_id)
+                && pad_cell_of(pad).is_some()
+            {
                 *comp_cell_counts.entry(pad.footprint_id).or_default() += 1;
             }
         }
@@ -623,33 +637,137 @@ pub fn solve_coupled_thermal_with_mna(
                 continue;
             }
             let cnt = comp_cell_counts.get(&pad.footprint_id).copied().unwrap_or(1) as f32;
-            let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
-                .floor() as isize;
-            let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
-                .floor() as isize;
-            if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
-                let l = pad
-                    .layers
-                    .iter()
-                    .find_map(|ln| grid_for_solve.layer_names.iter().position(|n| n == ln))
-                    .unwrap_or(0);
-                let idx = l * plane + cy as usize * grid_for_solve.nx + cx as usize;
-                grid_for_solve.boundaries.component_power_w[idx] += (p_mna / cnt).min(5.0);
+            if let Some(idx) = pad_cell_of(pad) {
+                grid_for_solve.boundaries.component_power_w[idx as usize] += (p_mna / cnt).min(5.0);
             }
         }
     }
 
-    // Intercept streamed frames so we can attach `circuit_ts` and record thermal/IR element curves.
+    // Inject MNA-solved boundary anchors for passively-fed power/signal nets without explicit VoltageSource.
+    let explicit_vs_nets: std::collections::HashSet<u32> = project
+        .boundary_conditions
+        .voltage_sources
+        .iter()
+        .filter(|vs| vs.enabled && vs.net_id != 0)
+        .map(|vs| vs.net_id)
+        .collect();
+    let explicit_load_pads: std::collections::HashSet<u32> = project
+        .boundary_conditions
+        .current_loads
+        .iter()
+        .filter(|ld| ld.enabled)
+        .flat_map(|ld| ld.pad_id.into_iter().chain(ld.return_pad_id))
+        .collect();
+    let ground_nets: std::collections::HashSet<u32> = project
+        .nets
+        .iter()
+        .filter(|n| n.hint == pcb_core::NetClassHint::Ground)
+        .map(|n| n.id)
+        .collect();
+    let existing_dirichlet_cells: std::collections::HashSet<u32> = grid_for_solve
+        .boundaries
+        .dirichlet_cells
+        .iter()
+        .map(|&(c, _)| c)
+        .collect();
+
+    // Group routed pads per passively-fed net and pick the highest-voltage pad as supply anchor.
+    let mut net_anchor: HashMap<u32, (u32, f32)> = HashMap::new();
+    for pad in &project.pads {
+        if pad.net_id == 0
+            || ground_nets.contains(&pad.net_id)
+            || explicit_vs_nets.contains(&pad.net_id)
+        {
+            continue;
+        }
+        let Some(&v_pad) = mna_res.pad_voltages_v.get(&pad.id) else {
+            continue;
+        };
+        if !v_pad.is_finite() || v_pad.abs() <= 1e-3 {
+            continue;
+        }
+        let Some(cell) = pad_cell_of(pad) else {
+            continue;
+        };
+        if grid_for_solve.copper_mask[cell as usize] == 0 {
+            continue;
+        }
+        net_anchor
+            .entry(pad.net_id)
+            .and_modify(|cur| {
+                if v_pad > cur.1 {
+                    *cur = (cell, v_pad);
+                }
+            })
+            .or_insert((cell, v_pad));
+    }
+    let mut synthetic_load_idx = project.boundary_conditions.current_loads.len();
+    for (&nid, &(cell, v_pad)) in &net_anchor {
+        if !existing_dirichlet_cells.contains(&cell) {
+            grid_for_solve.boundaries.dirichlet_cells.push((cell, v_pad));
+        }
+        // Inject settled component pad currents (opposite sign: MNA `i_in` enters component from copper).
+        for pad in &project.pads {
+            if pad.net_id != nid || explicit_load_pads.contains(&pad.id) {
+                continue;
+            }
+            let Some(&i_into_comp) = mna_res.pad_currents_a.get(&pad.id) else {
+                continue;
+            };
+            if !i_into_comp.is_finite() || i_into_comp.abs() < 1e-3 {
+                continue;
+            }
+            if let Some(pcell) = pad_cell_of(pad)
+                && pcell != cell
+                && grid_for_solve.copper_mask[pcell as usize] != 0
+            {
+                grid_for_solve.boundaries.current_injections.push((
+                    pcell,
+                    -i_into_comp,
+                    nid,
+                    synthetic_load_idx,
+                ));
+                synthetic_load_idx += 1;
+            }
+        }
+    }
+
+    // Intercept streamed frames so we can attach `circuit_ts` and merge MNA peak/branch metrics.
     let (mid_tx, mid_rx) = crossbeam_channel::unbounded::<SimFrameSnapshot>();
     let forwarder = stream_tx.map(|outer_tx| {
         let outer = outer_tx.clone();
         let circuit_arc = Arc::new(mna_res.circuit_ts.clone());
+        let peak_map = mna_res.branch_peak_current_a.clone();
+        let settled_i_map = mna_res.branch_settled_current_a.clone();
+        let settled_v_map = mna_res.branch_settled_voltage_v.clone();
+        let rms_p_map = mna_res.branch_rms_power_w.clone();
         std::thread::spawn(move || {
             let mut sent_circuit = false;
             while let Ok(mut snap) = mid_rx.recv() {
                 if !sent_circuit || snap.done {
                     snap.circuit_ts = Arc::clone(&circuit_arc);
                     sent_circuit = true;
+                }
+                if snap.heatmap_dirty || !snap.element_metrics.is_empty() || snap.done {
+                    for (&eid, &pk) in &peak_map {
+                        let e = snap.element_metrics.entry(eid).or_default();
+                        e.peak_current_a = Some(e.peak_current_a.unwrap_or(0.0).max(pk));
+                        if e.current_a.is_none()
+                            && let Some(&si) = settled_i_map.get(&eid)
+                        {
+                            e.current_a = Some(si);
+                        }
+                        if e.voltage_v.is_none()
+                            && let Some(&sv) = settled_v_map.get(&eid)
+                        {
+                            e.voltage_v = Some(sv);
+                        }
+                        if e.power_loss_mw.is_none()
+                            && let Some(&pw) = rms_p_map.get(&eid)
+                        {
+                            e.power_loss_mw = Some(pw * 1000.0);
+                        }
+                    }
                 }
                 let _ = outer.send(snap);
             }
@@ -669,9 +787,29 @@ pub fn solve_coupled_thermal_with_mna(
         let _ = h.join();
     }
 
-    // Populate thermal & IR readouts onto element waveforms so clicking traces/vias/zones shows graphs.
+    // Merge MNA branch peak/settled metrics into `last_ir.element_metrics`, and preserve MNA
+    // transient waveforms (only fall back to flat 2-point DC IR lines if MNA omitted an element).
     let t_end = config.env.duration_s.max(0.1) as f64;
-    if let Some(ir) = &res.last_ir {
+    if let Some(ir) = &mut res.last_ir {
+        for (&eid, &pk) in &mna_res.branch_peak_current_a {
+            let e = ir.element_metrics.entry(eid).or_default();
+            e.peak_current_a = Some(e.peak_current_a.unwrap_or(0.0).max(pk));
+            if e.current_a.is_none()
+                && let Some(&si) = mna_res.branch_settled_current_a.get(&eid)
+            {
+                e.current_a = Some(si);
+            }
+            if e.voltage_v.is_none()
+                && let Some(&sv) = mna_res.branch_settled_voltage_v.get(&eid)
+            {
+                e.voltage_v = Some(sv);
+            }
+            if e.power_loss_mw.is_none()
+                && let Some(&pw) = mna_res.branch_rms_power_w.get(&eid)
+            {
+                e.power_loss_mw = Some(pw * 1000.0);
+            }
+        }
         for (&eid, m) in &ir.element_metrics {
             let ew = mna_res
                 .circuit_ts
