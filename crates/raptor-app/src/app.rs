@@ -10,9 +10,9 @@ use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use pcb_core::{
     AppPreferences, BoundaryConditions, CircuitTimeSeries, ColormapKind, ElementId, ElementMetrics,
-    FieldQuantity, PcbProject, PowerLabelCategory, Probe, ProbeAggregation, ProbeScope,
-    TimeSeriesBuffer, classify_power_label, load_preferences, resolve_presets_path,
-    sample_colormap, save_preferences_atomic,
+    FieldQuantity, HeatmapScaleMode, PcbProject, PowerLabelCategory, Probe, ProbeAggregation,
+    ProbeScope, TimeSeriesBuffer, classify_power_label, compute_heatmap_scale_range,
+    load_preferences, resolve_presets_path, sample_colormap, save_preferences_atomic,
 };
 use pcb_mesh3d::{AssembledScene, AssemblyOptions};
 use rayon::prelude::*;
@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-type HeatmapCacheKey = (u64, FieldQuantity, usize, ColormapKind);
-type HeatmapCacheVal = (Arc<HeatmapOverlay>, (f32, f32));
+type HeatmapCacheKey = (u64, FieldQuantity, usize, ColormapKind, HeatmapScaleMode);
+type HeatmapCacheVal = (Arc<HeatmapOverlay>, (f32, f32, f32));
 
 #[derive(Clone)]
 pub struct CachedSimOutcome {
@@ -86,7 +86,7 @@ pub struct RaptorApp {
     pub heatmap_version_counter: u64,
     pub heatmap_cache: HashMap<HeatmapCacheKey, HeatmapCacheVal>,
     pub heatmap: Option<Arc<HeatmapOverlay>>,
-    pub heatmap_range: Option<(f32, f32)>,
+    pub heatmap_range: Option<(f32, f32, f32)>,
     pub heatmap_layer_idx: usize,
     pub active_field: FieldQuantity,
     pub show_heatmap_overlay: bool,
@@ -449,7 +449,14 @@ impl RaptorApp {
             .heatmap_layer_idx
             .min(grid.num_layers.saturating_sub(1));
         let colormap = self.prefs.visual_settings.colormap;
-        let cache_key = (self.snapshot_version, self.active_field, layer, colormap);
+        let scale_mode = self.prefs.visual_settings.heatmap_scale_mode;
+        let cache_key = (
+            self.snapshot_version,
+            self.active_field,
+            layer,
+            colormap,
+            scale_mode,
+        );
         if let Some((cached_hm, cached_range)) = self.heatmap_cache.get(&cache_key) {
             self.heatmap = Some(Arc::clone(cached_hm));
             self.heatmap_range = Some(*cached_range);
@@ -476,30 +483,8 @@ impl RaptorApp {
         let mask_slice = &grid.copper_mask[offset..offset + plane];
         let copper_only = self.active_field != FieldQuantity::TemperatureC;
 
-        let (mut mn, mut mx) = slice
-            .par_iter()
-            .enumerate()
-            .fold(
-                || (f32::INFINITY, f32::NEG_INFINITY),
-                |(lmn, lmx), (i, &v)| {
-                    if copper_only && mask_slice[i] == 0 {
-                        return (lmn, lmx);
-                    }
-                    if v.is_finite() {
-                        (lmn.min(v), lmx.max(v))
-                    } else {
-                        (lmn, lmx)
-                    }
-                },
-            )
-            .reduce(
-                || (f32::INFINITY, f32::NEG_INFINITY),
-                |(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)),
-            );
-        if !mn.is_finite() || mx <= mn {
-            mn = 0.0;
-            mx = 1.0;
-        }
+        let (mn, mx, true_peak) =
+            compute_heatmap_scale_range(slice, mask_slice, copper_only, scale_mode);
         let inv_span = 1.0 / (mx - mn).max(1e-6);
 
         let nx = grid.nx;
@@ -515,7 +500,12 @@ impl RaptorApp {
                     continue;
                 }
                 let t = ((slice[i] - mn) * inv_span).clamp(0.0, 1.0);
-                let col = sample_colormap(colormap, t);
+                let mut col = sample_colormap(colormap, t);
+                if !copper_only {
+                    // Ambient-faded thermal alpha keeps cool board regions readable under the overlay.
+                    let alpha_f = 0.18 + 0.72 * t.powf(0.65);
+                    col[3] = (alpha_f * 255.0).round() as u8;
+                }
                 row[dst..dst + 4].copy_from_slice(&col);
             }
         });
@@ -586,14 +576,15 @@ impl RaptorApp {
             min_xy,
             max_xy,
             z_mm,
-            alpha: 0.88,
+            alpha: if copper_only { 0.88 } else { 1.0 },
         });
         if self.heatmap_cache.len() >= 24 {
             self.heatmap_cache.clear();
         }
-        self.heatmap_cache.insert(cache_key, (Arc::clone(&overlay), (mn, mx)));
+        self.heatmap_cache
+            .insert(cache_key, (Arc::clone(&overlay), (mn, mx, true_peak)));
         self.heatmap = Some(overlay);
-        self.heatmap_range = Some((mn, mx));
+        self.heatmap_range = Some((mn, mx, true_peak));
     }
 
     fn process_events(&mut self, ctx: &egui::Context) {
@@ -1241,13 +1232,18 @@ impl RaptorApp {
         }
 
         // Compact floating colorbar legend when a simulation heatmap is active
-        let legend_box_rect = if let Some((mn, mx)) = self.heatmap_range {
+        let legend_box_rect = if let Some((mn, mx, true_peak)) = self.heatmap_range {
+            let show_peak = self.prefs.visual_settings.heatmap_scale_mode
+                == HeatmapScaleMode::AutoPercentile
+                && true_peak > mx * 1.005;
             let bar_w = 18.0;
             let bar_h = 150.0;
             let pad = 14.0;
+            let box_w = if show_peak { bar_w + 106.0 } else { bar_w + 86.0 };
+            let box_h = if show_peak { bar_h + 54.0 } else { bar_h + 38.0 };
             let box_rect = Rect::from_min_size(
-                pos2(rect.right() - bar_w - 86.0 - pad, rect.bottom() - bar_h - 38.0 - pad),
-                vec2(bar_w + 86.0, bar_h + 38.0),
+                pos2(rect.right() - box_w - pad, rect.bottom() - box_h - pad),
+                vec2(box_w, box_h),
             );
             ui.painter().rect_filled(
                 box_rect,
@@ -1279,10 +1275,15 @@ impl RaptorApp {
                 FontId::proportional(11.0),
                 text_col,
             );
+            let top_label = if show_peak {
+                format!("≥{mx:.2}")
+            } else {
+                format!("{mx:.2}")
+            };
             ui.painter().text(
                 pos2(grad_x + bar_w + 6.0, grad_top),
                 Align2::LEFT_TOP,
-                format!("{mx:.2}"),
+                top_label,
                 FontId::monospace(10.5),
                 text_col,
             );
@@ -1300,6 +1301,16 @@ impl RaptorApp {
                 FontId::monospace(10.5),
                 text_col,
             );
+            if show_peak {
+                let warn_col = hex_to_color32(self.prefs.ui_colors.status_warning);
+                ui.painter().text(
+                    pos2(box_rect.left() + 10.0, box_rect.bottom() - 6.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("Peak: {true_peak:.2}"),
+                    FontId::monospace(10.0),
+                    warn_col,
+                );
+            }
             Some(box_rect)
         } else {
             None
@@ -1623,6 +1634,29 @@ impl RaptorApp {
                                 .changed()
                             {
                                 // no-op; state toggled in place
+                            }
+
+                            // Heatmap scale mode toggle (P99.5 percentile vs Full Range)
+                            let is_pct = self.prefs.visual_settings.heatmap_scale_mode
+                                == HeatmapScaleMode::AutoPercentile;
+                            let scale_lbl = if is_pct {
+                                RichText::new("P99.5").small().strong().color(accent)
+                            } else {
+                                RichText::new("Full").small()
+                            };
+                            if ui
+                                .button(scale_lbl)
+                                .on_hover_text(
+                                    "Toggle heatmap scaling between P99.5 auto-contrast (prevents single-pixel spike washout) and Full [min, max] range",
+                                )
+                                .clicked()
+                            {
+                                self.prefs.visual_settings.heatmap_scale_mode = if is_pct {
+                                    HeatmapScaleMode::FullRange
+                                } else {
+                                    HeatmapScaleMode::AutoPercentile
+                                };
+                                self.refresh_heatmap_texture();
                             }
                         });
                     });

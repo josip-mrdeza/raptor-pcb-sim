@@ -15,7 +15,7 @@ pub use boundary::{
     BoundaryConditions, CurrentLoad, LoadWaveform, ThermalEnvironment, VoltageSource,
 };
 pub use cancel::{CancellationToken, CancelledError, JobProgress};
-pub use color::{ColormapKind, HexColor, UiColorSchema, sample_colormap};
+pub use color::{ColormapKind, HexColor, UiColorSchema, compute_heatmap_scale_range, sample_colormap};
 pub use materials::{Material, MaterialId, MaterialLibrary};
 pub use model::{
     BoardOutline, CopperZone, EmbeddedAsset, Footprint, LayerKind, LogicalPin, ModelRef,
@@ -23,7 +23,7 @@ pub use model::{
     Stackup, StackupLayer, TraceArc, TraceSegment, Via, classify_power_label, guess_rail_voltage,
 };
 pub use prefs::{
-    AppPreferences, ComputeBackendPref, SimDefaults, SimPreset, VisualSettings,
+    AppPreferences, ComputeBackendPref, HeatmapScaleMode, SimDefaults, SimPreset, VisualSettings,
     discover_kicad_3d_search_paths, load_preferences, resolve_presets_path,
     save_preferences_atomic,
 };

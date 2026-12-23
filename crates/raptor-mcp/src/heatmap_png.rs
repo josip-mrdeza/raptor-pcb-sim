@@ -1,7 +1,7 @@
 //! Headless Rayon-parallel 2D PCB field heatmap PNG renderer with colorbar scale strip.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use pcb_core::{ColormapKind, FieldQuantity, sample_colormap};
+use pcb_core::{ColormapKind, FieldQuantity, HeatmapScaleMode, compute_heatmap_scale_range, sample_colormap};
 use rayon::prelude::*;
 use sim_engine::{IrDropResult, SimGrid, ThermalResult};
 use std::fs::File;
@@ -16,6 +16,7 @@ pub struct RenderedHeatmap {
     pub field: String,
     pub unit: String,
     pub min_val: f32,
+    pub scale_max_val: f32,
     pub max_val: f32,
     pub png_base64: Option<String>,
 }
@@ -28,6 +29,7 @@ pub fn render_heatmap_png(
     field: FieldQuantity,
     layer_idx: usize,
     colormap: ColormapKind,
+    scale_mode: HeatmapScaleMode,
     out_path: Option<&Path>,
     return_base64: bool,
 ) -> Result<RenderedHeatmap, String> {
@@ -67,31 +69,9 @@ pub fn render_heatmap_png(
     let mask_slice = &grid.copper_mask[offset..offset + plane];
     let copper_only = field != FieldQuantity::TemperatureC;
 
-    let (mut mn, mut mx) = slice
-        .par_iter()
-        .enumerate()
-        .fold(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(lmn, lmx), (i, &v)| {
-                if copper_only && mask_slice[i] == 0 {
-                    return (lmn, lmx);
-                }
-                if v.is_finite() {
-                    (lmn.min(v), lmx.max(v))
-                } else {
-                    (lmn, lmx)
-                }
-            },
-        )
-        .reduce(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)),
-        );
-    if !mn.is_finite() || mx <= mn {
-        mn = 0.0;
-        mx = 1.0;
-    }
-    let inv_span = 1.0 / (mx - mn).max(1e-6);
+    let (mn, scale_mx, true_peak) =
+        compute_heatmap_scale_range(slice, mask_slice, copper_only, scale_mode);
+    let inv_span = 1.0 / (scale_mx - mn).max(1e-6);
 
     // Keep output PNG legible & compact for LLM vision context (cap board side around ~900px,
     // upscale tiny boards so small demo PCBs remain sharp).
@@ -215,7 +195,8 @@ pub fn render_heatmap_png(
         field: field.label().to_string(),
         unit: field.unit().to_string(),
         min_val: mn,
-        max_val: mx,
+        scale_max_val: scale_mx,
+        max_val: true_peak,
         png_base64: return_base64.then(|| BASE64.encode(&png_bytes)),
     })
 }

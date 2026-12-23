@@ -107,6 +107,13 @@ impl Default for SimDefaults {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HeatmapScaleMode {
+    #[default]
+    AutoPercentile,
+    FullRange,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualSettings {
     pub colormap: ColormapKind,
@@ -116,6 +123,8 @@ pub struct VisualSettings {
     pub show_probes: bool,
     pub show_silkscreen: bool,
     pub show_grid_floor: bool,
+    #[serde(default)]
+    pub heatmap_scale_mode: HeatmapScaleMode,
 }
 
 impl Default for VisualSettings {
@@ -128,6 +137,7 @@ impl Default for VisualSettings {
             show_probes: true,
             show_silkscreen: true,
             show_grid_floor: true,
+            heatmap_scale_mode: HeatmapScaleMode::AutoPercentile,
         }
     }
 }
