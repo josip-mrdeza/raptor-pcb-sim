@@ -462,3 +462,78 @@ pub fn sample_colormap(kind: ColormapKind, t: f32) -> [u8; 4] {
         255,
     ]
 }
+
+/// Computes `(scale_min, scale_max, true_peak)` for heatmap colormapping.
+/// In `AutoPercentile` mode, clips rare single-pixel spikes at P99.5 (falling back to P99.9 or
+/// `true_peak` if the field is nearly flat with a sharp hotspot) so 99% of the board stays legible.
+pub fn compute_heatmap_scale_range(
+    slice: &[f32],
+    mask_slice: &[u8],
+    copper_only: bool,
+    mode: crate::prefs::HeatmapScaleMode,
+) -> (f32, f32, f32) {
+    let mut mn = f32::INFINITY;
+    let mut true_peak = f32::NEG_INFINITY;
+    let mut active_count = 0usize;
+
+    for (i, &v) in slice.iter().enumerate() {
+        if copper_only && mask_slice.get(i).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        if v.is_finite() {
+            mn = mn.min(v);
+            true_peak = true_peak.max(v);
+            active_count += 1;
+        }
+    }
+
+    if !mn.is_finite() || true_peak <= mn || active_count == 0 {
+        return (0.0, 1.0, 1.0);
+    }
+
+    if mode == crate::prefs::HeatmapScaleMode::FullRange || active_count < 32 {
+        return (mn, true_peak, true_peak);
+    }
+
+    const MAX_SAMPLES: usize = 65_536;
+    let stride = (active_count / MAX_SAMPLES).max(1);
+    let mut buf = Vec::with_capacity(active_count.min(MAX_SAMPLES) + 1);
+    let mut seen = 0usize;
+    for (i, &v) in slice.iter().enumerate() {
+        if copper_only && mask_slice.get(i).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        if v.is_finite() {
+            if seen.is_multiple_of(stride) {
+                buf.push(v);
+            }
+            seen += 1;
+        }
+    }
+    if buf.len() < 32 {
+        return (mn, true_peak, true_peak);
+    }
+
+    let len = buf.len();
+    let idx995 = ((len - 1) as f64 * 0.995).round() as usize;
+    let p995 = *buf
+        .select_nth_unstable_by(idx995, |a, b| a.total_cmp(b))
+        .1;
+
+    let span = true_peak - mn;
+    let mut scale_max = if p995 - mn >= 0.02 * span {
+        p995
+    } else {
+        let idx999 = ((len - 1) as f64 * 0.999).round() as usize;
+        let p999 = *buf
+            .select_nth_unstable_by(idx999, |a, b| a.total_cmp(b))
+            .1;
+        if p999 - mn >= 0.01 * span {
+            p999
+        } else {
+            true_peak
+        }
+    };
+    scale_max = scale_max.max(mn + 1e-4).min(true_peak);
+    (mn, scale_max, true_peak)
+}

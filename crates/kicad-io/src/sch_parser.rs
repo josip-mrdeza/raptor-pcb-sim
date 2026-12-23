@@ -7,8 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
+pub struct LibSymbolMeta {
+    pub description: String,
+    pub pin_names: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SchematicDoc {
     pub kicad_version: u32,
+    pub lib_symbols: BTreeMap<String, LibSymbolMeta>,
     pub symbols: Vec<SchematicSymbol>,
     pub labels: Vec<String>,
     pub sheet_files: Vec<String>,
@@ -60,6 +67,47 @@ pub fn parse_kicad_sch_str(
             .unwrap_or(0),
         ..Default::default()
     };
+
+    if let Some(lib_syms) = root.find_child("lib_symbols") {
+        fn collect_lib_pins(node: &SExpr, pin_names: &mut BTreeMap<String, String>) {
+            for pin in node.children_with_tag("pin") {
+                let num = pin.child_arg_text("number").unwrap_or("").trim();
+                let name = pin.child_arg_text("name").unwrap_or("").trim();
+                if !num.is_empty() && !name.is_empty() && name != "~" {
+                    pin_names.insert(num.to_string(), name.to_string());
+                }
+            }
+            for sub in node.children_with_tag("symbol") {
+                collect_lib_pins(sub, pin_names);
+            }
+        }
+
+        for sym_def in lib_syms.children_with_tag("symbol") {
+            let Some(lib_id) = sym_def.first_arg_text() else {
+                continue;
+            };
+            let mut meta = LibSymbolMeta::default();
+            for prop in sym_def.children_with_tag("property") {
+                let Some(items) = prop.as_list() else {
+                    continue;
+                };
+                if let (Some(k), Some(v)) = (
+                    items.get(1).and_then(SExpr::as_text),
+                    items.get(2).and_then(SExpr::as_text),
+                ) && (k.eq_ignore_ascii_case("Description")
+                    || k.eq_ignore_ascii_case("ki_description"))
+                    && !v.trim().is_empty()
+                    && meta.description.is_empty()
+                {
+                    meta.description = v.trim().to_string();
+                }
+            }
+            collect_lib_pins(sym_def, &mut meta.pin_names);
+            if !meta.description.is_empty() || !meta.pin_names.is_empty() {
+                doc.lib_symbols.insert(lib_id.to_string(), meta);
+            }
+        }
+    }
 
     for sym_node in root.children_with_tag("symbol") {
         // Skip library symbol definitions nested inside `(lib_symbols ...)` — we are iterating direct children of root.
@@ -276,6 +324,9 @@ pub fn discover_and_load_schematics_for_pcb(
         merged_doc.kicad_version = merged_doc.kicad_version.max(doc.kicad_version);
         merged_doc.wire_count += doc.wire_count;
         merged_doc.labels.extend(doc.labels);
+        for (k, v) in doc.lib_symbols {
+            merged_doc.lib_symbols.entry(k).or_insert(v);
+        }
 
         for sym in doc.symbols {
             if let Some(&idx) = sym_index.get(&sym.reference) {
@@ -353,6 +404,24 @@ pub fn merge_schematic_into_pcb(doc: &SchematicDoc, project: &mut PcbProject) ->
             }
             for (k, v) in &sym.properties {
                 fp.properties.insert(k.clone(), v.clone());
+            }
+            if let Some(meta) = doc.lib_symbols.get(&sym.lib_id) {
+                if !meta.description.is_empty() {
+                    fp.properties
+                        .entry("Sim.SymbolDesc".to_string())
+                        .or_insert_with(|| meta.description.clone());
+                }
+                if !meta.pin_names.is_empty() {
+                    let pin_map_str = meta
+                        .pin_names
+                        .iter()
+                        .map(|(num, name)| format!("{num}={name}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    fp.properties
+                        .entry("Sim.PinMap".to_string())
+                        .or_insert(pin_map_str);
+                }
             }
             updated += 1;
         }

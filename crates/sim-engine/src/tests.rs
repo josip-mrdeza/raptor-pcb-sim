@@ -170,6 +170,8 @@ fn test_ir_drop_analytical_trace_resistance() {
         via_links: Vec::new(),
         trace_cross_section_mm2: std::collections::HashMap::new(),
         trace_geometries: Vec::new(),
+        pad_to_footprint: std::collections::HashMap::new(),
+        footprint_center_cell: Vec::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: vec![(0, 5.0), (nx as u32, 5.0)],
             current_injections: vec![
@@ -327,6 +329,8 @@ fn test_thermal_steady_state_analytical_cooling() {
         via_links: Vec::new(),
         trace_cross_section_mm2: std::collections::HashMap::new(),
         trace_geometries: Vec::new(),
+        pad_to_footprint: std::collections::HashMap::new(),
+        footprint_center_cell: Vec::new(),
         boundaries: crate::grid::BoundaryNodeLists {
             dirichlet_cells: Vec::new(),
             current_injections: Vec::new(),
@@ -1773,4 +1777,456 @@ fn test_bms_real_board_c16_inrush_and_trace_kcl() {
     assert!(buck_seg_wfs > 0, "expected transient waveforms on /+BUCK_OUT traces");
     let max_s = if cfg!(debug_assertions) { 30.0 } else { 2.0 };
     assert!(elapsed.as_secs_f64() < max_s, "BMS MNA took too long: {:.3}s (limit {max_s}s)", elapsed.as_secs_f64());
+}
+
+#[test]
+fn test_diode_with_r_series_exact_kcl_no_mega_amp_blowup() {
+    use pcb_core::*;
+    // Part A: 30 V source (0.05 Ω) -> 0.015 Ω fuse -> forward diode (r_series = 0.12 Ω) -> GND.
+    let proj_fwd = PcbProject {
+        name: "diode_fwd_rs".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "/VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "/VFUSED".into(), hint: NetClassHint::Power },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "F1", "15A", "Device:Fuse"),
+            make_mna_fp(2, "D1", "1N4148", "Device:D"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            // Pin 1 = K (GND), Pin 2 = A (/VFUSED) -> forward biased into GND!
+            make_mna_pad(3, 2, "1", 1),
+            make_mna_pad(4, 2, "2", 3),
+        ],
+        boundary_conditions: BoundaryConditions {
+            voltage_sources: vec![VoltageSource {
+                name: "VIN".into(),
+                net_id: 2,
+                footprint_id: None,
+                pad_id: None,
+                voltage_v: 30.0,
+                series_resistance_ohm: 0.05,
+                waveform: LoadWaveform::Constant,
+                enabled: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let res = crate::solve_transient_mna(
+        &proj_fwd,
+        &crate::MnaConfig {
+            start_from_dc_op: true,
+            total_duration_s: 0.01,
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+    )
+    .expect("mna fwd diode");
+    assert!(res.converged, "fwd diode MNA failed: {:?}", res.warnings);
+    let i_f = res.circuit_ts.pin(1, "1").unwrap().current_a.last().unwrap().1;
+    let i_d = res.circuit_ts.pin(2, "2").unwrap().current_a.last().unwrap().1;
+    assert!(
+        (i_f - i_d).abs() < 1e-3,
+        "KCL violated between F1 ({i_f:.6} A) and D1 ({i_d:.6} A)"
+    );
+    assert!(
+        i_d > 140.0 && i_d < 170.0,
+        "expected ~156 A through Rs-limited diode, got {i_d:.3} A"
+    );
+    assert!(
+        res.warnings.iter().any(|w| w.contains("conducting") && w.contains("D1")),
+        "expected steady-state diode over-current warning, got {:?}",
+        res.warnings
+    );
+
+    // Part B: Reverse-biased 15 V Zener at 12 V draws < 1 µA, and at 17 V clamps accurately to KCL.
+    let make_zener_proj = |v_in: f32| PcbProject {
+        name: "zener_rev".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "/VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "/VZ".into(), hint: NetClassHint::Power },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "R1", "10R", "Device:R"),
+            make_mna_fp(2, "DZ1", "BZT52C15", "Device:D_Zener"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 2),
+            make_mna_pad(2, 1, "2", 3),
+            make_mna_pad(3, 2, "1", 3), // K to /VZ
+            make_mna_pad(4, 2, "2", 1), // A to GND
+        ],
+        boundary_conditions: BoundaryConditions {
+            voltage_sources: vec![VoltageSource {
+                name: "VIN".into(),
+                net_id: 2,
+                footprint_id: None,
+                pad_id: None,
+                voltage_v: v_in,
+                series_resistance_ohm: 0.05,
+                waveform: LoadWaveform::Constant,
+                enabled: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r12 = crate::solve_transient_mna(
+        &make_zener_proj(12.0),
+        &crate::MnaConfig {
+            start_from_dc_op: true,
+            total_duration_s: 0.005,
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+    )
+    .expect("zener 12V");
+    let iz_12 = r12.circuit_ts.pin(2, "1").unwrap().current_a.last().unwrap().1.abs();
+    assert!(iz_12 < 1e-6, "15 V Zener at 12 V should leak < 1 µA, got {iz_12:e} A");
+
+    let r17 = crate::solve_transient_mna(
+        &make_zener_proj(17.0),
+        &crate::MnaConfig {
+            start_from_dc_op: true,
+            total_duration_s: 0.005,
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+    )
+    .expect("zener 17V");
+    let ir_17 = r17.circuit_ts.pin(1, "1").unwrap().current_a.last().unwrap().1;
+    let iz_17 = r17.circuit_ts.pin(2, "1").unwrap().current_a.last().unwrap().1;
+    assert!(
+        (ir_17 - iz_17).abs() < 1e-4,
+        "Zener KCL violated: R1={ir_17:.6} A vs DZ1={iz_17:.6} A"
+    );
+    assert!(iz_17 > 0.05 && iz_17 < 0.25, "expected ~0.10-0.15 A clamp, got {iz_17:.4} A");
+}
+
+#[test]
+fn test_ir_drop_zero_load_zero_drift_gpu_and_cpu() {
+    use pcb_core::*;
+    let cancel = CancellationToken::new();
+    let mats = MaterialLibrary::default_engineering();
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+
+    for v_nom in [3.3f32, 30.0f32] {
+        let proj = PcbProject {
+            name: format!("zero_load_{v_nom}"),
+            outline: BoardOutline {
+                outer: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]],
+                holes: Vec::new(),
+            },
+            stackup: Stackup {
+                layers: vec![StackupLayer {
+                    id: 0,
+                    name: "F.Cu".into(),
+                    kind: LayerKind::Copper,
+                    thickness_mm: 0.035,
+                    z_bottom_mm: 1.565,
+                    z_top_mm: 1.600,
+                    material_id: "copper".into(),
+                    color: HexColor::from_rgb(0xC8, 0x75, 0x33),
+                }],
+                total_thickness_mm: 1.6,
+            },
+            nets: vec![
+                Net { id: 0, name: String::new(), hint: NetClassHint::Signal },
+                Net { id: 1, name: "/RAIL".into(), hint: NetClassHint::Power },
+            ],
+            segments: vec![TraceSegment {
+                id: 1,
+                uuid: String::new(),
+                start_mm: [2.0, 10.0],
+                end_mm: [38.0, 10.0],
+                width_mm: 2.0,
+                layer_name: "F.Cu".into(),
+                net_id: 1,
+            }],
+            pads: vec![Pad {
+                id: 1,
+                footprint_id: 1,
+                number: "1".into(),
+                pos_mm: [4.0, 10.0],
+                rotation_deg: 0.0,
+                size_mm: [2.0, 2.0],
+                drill_mm: None,
+                shape: PadShape::Rect,
+                kind: PadKind::Smd,
+                layers: vec!["F.Cu".into()],
+                net_id: 1,
+            }],
+            boundary_conditions: BoundaryConditions {
+                voltage_sources: vec![VoltageSource {
+                    name: "RAIL".into(),
+                    net_id: 1,
+                    footprint_id: None,
+                    pad_id: Some(1),
+                    voltage_v: v_nom,
+                    series_resistance_ohm: 0.0,
+                    waveform: LoadWaveform::Constant,
+                    enabled: true,
+                }],
+                current_loads: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let grid = SimGrid::build(&proj, &mats, 0.25, budget, &cancel).expect("grid");
+        let cfg = crate::IrDropConfig {
+            max_iterations: 16000,
+            omega: 1.92,
+            ..Default::default()
+        };
+
+        let cpu_ctx = crate::ComputeContext::cpu_only();
+        let cpu_res = crate::solve_ir_drop(&cpu_ctx, &grid, &cfg, None, None, &cancel).expect("cpu ir");
+        assert!(
+            cpu_res.max_drop_mv < 1e-4,
+            "CPU zero-load drift at {v_nom} V: max_drop_mv={}",
+            cpu_res.max_drop_mv
+        );
+        assert!(
+            cpu_res.max_j_a_mm2 < 1e-4,
+            "CPU zero-load phantom J at {v_nom} V: {}",
+            cpu_res.max_j_a_mm2
+        );
+        for (i, &v) in cpu_res.voltage_v.iter().enumerate() {
+            if grid.copper_mask[i] != 0 && grid.net_id[i] == 1 {
+                assert!((v - v_nom).abs() < 1e-5, "CPU voltage drift: {v} vs {v_nom}");
+            }
+        }
+
+        let auto_ctx = crate::ComputeContext::init(ComputeBackendPref::AutoGpuThenCpu);
+        if auto_ctx.gpu.is_some() {
+            let gpu_res =
+                crate::solve_ir_drop(&auto_ctx, &grid, &cfg, None, None, &cancel).expect("gpu ir");
+            assert!(
+                gpu_res.max_drop_mv < 1e-4,
+                "GPU zero-load drift at {v_nom} V: max_drop_mv={}",
+                gpu_res.max_drop_mv
+            );
+            assert!(
+                gpu_res.max_j_a_mm2 < 1e-4,
+                "GPU zero-load phantom J at {v_nom} V: {}",
+                gpu_res.max_j_a_mm2
+            );
+            for (i, &v) in gpu_res.voltage_v.iter().enumerate() {
+                if grid.copper_mask[i] != 0 && grid.net_id[i] == 1 {
+                    assert!((v - v_nom).abs() < 1e-5, "GPU voltage drift: {v} vs {v_nom}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_kicad_sch_lib_symbols_bidirectional_tvs_and_bzt52c() {
+    use pcb_core::*;
+    let sch = r#"
+    (kicad_sch (version 20231120)
+      (lib_symbols
+        (symbol "Device:D_TVS"
+          (property "Description" "Bidirectional transient-voltage-suppression diode")
+          (symbol "D_TVS_1_1"
+            (pin passive line (at 0 0 0) (length 2.54) (name "A1") (number "1"))
+            (pin passive line (at 0 0 0) (length 2.54) (name "A2") (number "2"))
+          )
+        )
+        (symbol "Device:LED_KRGB"
+          (property "Description" "RGB LED, cathode/red/green/blue")
+          (symbol "LED_KRGB_1_1"
+            (pin passive line (at 0 0 0) (length 2.54) (name "K") (number "1"))
+            (pin passive line (at 0 0 0) (length 2.54) (name "RA") (number "2"))
+            (pin passive line (at 0 0 0) (length 2.54) (name "GA") (number "3"))
+            (pin passive line (at 0 0 0) (length 2.54) (name "BA") (number "4"))
+          )
+        )
+      )
+      (symbol (lib_id "Device:D_TVS")
+        (property "Reference" "D2")
+        (property "Value" "SMCJ33A")
+      )
+      (symbol (lib_id "Device:D_Zener")
+        (property "Reference" "D1")
+        (property "Value" "BZT52C15")
+      )
+      (symbol (lib_id "Device:LED_KRGB")
+        (property "Reference" "D4")
+        (property "Value" "RGB_LED")
+      )
+    )
+    "#;
+
+    let cancel = CancellationToken::new();
+    let doc = kicad_io::parse_kicad_sch_str(sch, &cancel).expect("parse sch");
+    assert!(doc.lib_symbols.contains_key("Device:D_TVS"));
+    assert!(doc.lib_symbols.contains_key("Device:LED_KRGB"));
+
+    let mut proj = PcbProject {
+        name: "lib_sym_test".into(),
+        nets: vec![
+            Net { id: 1, name: "GND".into(), hint: NetClassHint::Ground },
+            Net { id: 2, name: "/VIN".into(), hint: NetClassHint::Power },
+            Net { id: 3, name: "/LED_R".into(), hint: NetClassHint::Signal },
+            Net { id: 4, name: "/LED_G".into(), hint: NetClassHint::Signal },
+            Net { id: 5, name: "/LED_B".into(), hint: NetClassHint::Signal },
+        ],
+        footprints: vec![
+            make_mna_fp(1, "D2", "SMCJ33A", "Device:D_TVS"),
+            make_mna_fp(2, "D1", "BZT52C15", "Device:D_Zener"),
+            make_mna_fp(3, "D4", "RGB_LED", "Device:LED_KRGB"),
+        ],
+        pads: vec![
+            make_mna_pad(1, 1, "1", 1),
+            make_mna_pad(2, 1, "2", 2),
+            make_mna_pad(3, 2, "1", 2),
+            make_mna_pad(4, 2, "2", 1),
+            make_mna_pad(5, 3, "1", 1),
+            make_mna_pad(6, 3, "2", 3),
+            make_mna_pad(7, 3, "3", 4),
+            make_mna_pad(8, 3, "4", 5),
+        ],
+        ..Default::default()
+    };
+
+    kicad_io::merge_schematic_into_pcb(&doc, &mut proj);
+    let circuit = crate::extract_circuit_from_project(&proj);
+
+    let d2 = circuit.components.iter().find(|c| c.reference == "D2").expect("D2");
+    match d2.kind {
+        crate::ExtractedKind::Diode { bidirectional, v_br, .. } => {
+            assert!(bidirectional, "Device:D_TVS must be modeled as bidirectional");
+            assert_eq!(v_br, Some(33.0));
+        }
+        _ => panic!("expected Diode for D2"),
+    }
+    assert!(
+        circuit.warnings.iter().any(|w| w.contains("D2") && w.contains("SMCJ33A")),
+        "expected BOM mismatch warning for D2, got {:?}",
+        circuit.warnings
+    );
+
+    let d1 = circuit.components.iter().find(|c| c.reference == "D1").expect("D1");
+    match d1.kind {
+        crate::ExtractedKind::Diode { v_br, .. } => {
+            assert_eq!(v_br, Some(15.0), "expected BZT52C15 Vbr = 15 V");
+        }
+        _ => panic!("expected Diode for D1"),
+    }
+
+    let d4 = circuit.components.iter().find(|c| c.reference == "D4").expect("D4");
+    match d4.kind {
+        crate::ExtractedKind::MultiDiode { common_is_cathode, common_pin_idx, .. } => {
+            assert!(common_is_cathode);
+            assert_eq!(d4.pins.len(), 4, "RGB LED must keep all 4 pins");
+            assert_eq!(d4.pins[common_pin_idx].pin_number, "1");
+        }
+        _ => panic!("expected MultiDiode for D4"),
+    }
+}
+
+#[test]
+fn test_bms_real_board_full_coupled_sanity() {
+    let pcb_path = Path::new(r"C:\Users\joki\.gemini\antigravity\scratch\bms_4s_5a\bms_4s_5a.kicad_pcb");
+    if !pcb_path.exists() {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    let mut project = kicad_io::parse_kicad_pcb_file(pcb_path, &cancel).expect("parse bms pcb");
+    if let Some((doc, _)) = kicad_io::discover_and_load_schematics_for_pcb(pcb_path, &cancel).expect("discover sch") {
+        kicad_io::merge_schematic_into_pcb(&doc, &mut project);
+    }
+    project.boundary_conditions = pcb_core::BoundaryConditions::auto_infer_defaults(&project);
+
+    let mats = pcb_core::MaterialLibrary::default_engineering();
+    let ctx = crate::ComputeContext::init(pcb_core::ComputeBackendPref::AutoGpuThenCpu);
+    let budget = VramBudget {
+        budget_bytes: 512 * 1024 * 1024,
+    };
+    let grid = SimGrid::build_with_context(
+        Some(&ctx),
+        &project,
+        &mats,
+        0.30,
+        budget,
+        &cancel,
+    )
+    .expect("bms grid");
+
+    let tcfg = crate::ThermalConfig {
+        env: pcb_core::ThermalEnvironment {
+            duration_s: 10.0,
+            ambient_c: 25.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let res = crate::solve_coupled_thermal_with_mna(
+        &ctx,
+        &project,
+        &grid,
+        &tcfg,
+        &crate::MnaConfig::default(),
+        &[],
+        None,
+        &cancel,
+    )
+    .expect("bms coupled solve");
+
+    let mna = res.mna.as_ref().expect("mna present");
+    assert!(mna.converged, "BMS MNA should converge: {:?}", mna.warnings);
+    assert!(
+        mna.warnings.iter().any(|w| w.contains("D2") && w.contains("SMCJ33A")),
+        "expected D2 BOM mismatch warning, got {:?}",
+        mna.warnings
+    );
+
+    let max_pin_i = mna
+        .pad_currents_a
+        .values()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    let d2 = project.footprint_by_ref("D2").expect("D2");
+    let d2_i = mna
+        .circuit_ts
+        .pin(d2.id, "2")
+        .and_then(|p| p.current_a.last().map(|&(_, i)| i.abs()))
+        .unwrap_or(0.0);
+    println!(
+        "[bms-coupled] max_pin_i={max_pin_i:.3} A, D2.2={d2_i:e} A, T_max={:.2} °C",
+        res.max_temp_c
+    );
+    assert!(max_pin_i < 10.0, "BMS max pin current unrealistic: {max_pin_i:.3} A");
+    assert!(d2_i < 1e-3, "BMS D2 TVS current should be < 1 mA, got {d2_i:e} A");
+
+    let ir = res.last_ir.as_ref().expect("ir present");
+    let max_v = ir.voltage_v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let fp_temp_count = ir
+        .element_metrics
+        .iter()
+        .filter(|(k, v)| matches!(k, pcb_core::ElementId::Footprint(_)) && v.temp_c.is_some())
+        .count();
+    println!(
+        "[bms-coupled] max_v={max_v:.4} V, max_drop_mv={:.2}, joule={:.3} W, fp_temp_count={fp_temp_count}",
+        ir.max_drop_mv, ir.total_joule_power_w
+    );
+    assert!(max_v <= 30.05, "IR voltage drifted above supply: {max_v:.4} V");
+    assert!(ir.max_drop_mv < 1000.0, "IR drop too large: {:.2} mV", ir.max_drop_mv);
+    assert!(
+        ir.total_joule_power_w < 10.0,
+        "Joule loss unrealistic: {:.3} W",
+        ir.total_joule_power_w
+    );
+    assert!(res.max_temp_c < 100.0, "thermal peak unrealistic: {:.2} °C", res.max_temp_c);
+    assert!(fp_temp_count > 0, "expected populated ElementId::Footprint temperatures");
 }

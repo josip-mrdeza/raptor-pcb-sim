@@ -179,13 +179,13 @@ pub(crate) fn compute_sheet_conductance(grid: &SimGrid, temp_c: Option<&[f32]>) 
         .collect()
 }
 
-/// Immutable per-grid IR topology (anchors, injections, seeded voltages, BFS floating-island guard).
+/// Immutable per-grid IR topology (anchors, injections, perturbation seed `u = V - V_ref`, BFS guard).
 /// Computed once per simulation and reused across all electro-thermal coupling steps.
 pub(crate) struct IrTopology {
     pub fixed_flag: Vec<u32>,
     pub injection_a: Vec<f32>,
     pub net_src_v: HashMap<u32, f32>,
-    pub seed_voltage: Vec<f32>,
+    pub seed_u: Vec<f32>,
 }
 
 impl IrTopology {
@@ -194,23 +194,15 @@ impl IrTopology {
         let base_csr = build_via_csr(grid, None);
 
         let mut fixed_flag = vec![0u32; n];
-        let mut seed_voltage = vec![0.0f32; n];
+        let mut seed_u = vec![0.0f32; n];
         let mut net_src_v: HashMap<u32, f32> = HashMap::new();
 
         for &(cell, v) in &grid.boundaries.dirichlet_cells {
             let ci = cell as usize;
             if ci < n {
                 fixed_flag[ci] = 1;
-                seed_voltage[ci] = v;
-                net_src_v.insert(grid.net_id[ci], v);
-            }
-        }
-        for i in 0..n {
-            if grid.copper_mask[i] != 0
-                && fixed_flag[i] == 0
-                && let Some(&v) = net_src_v.get(&grid.net_id[i])
-            {
-                seed_voltage[i] = v;
+                let v_ref = *net_src_v.entry(grid.net_id[ci]).or_insert(v);
+                seed_u[ci] = v - v_ref;
             }
         }
 
@@ -280,7 +272,7 @@ impl IrTopology {
             fixed_flag,
             injection_a,
             net_src_v,
-            seed_voltage,
+            seed_u,
         }
     }
 }
@@ -752,7 +744,7 @@ impl GpuIrDropState {
 pub(crate) struct IrSolverSession {
     topo: IrTopology,
     gpu: Option<GpuIrDropState>,
-    cpu_voltage: Vec<f32>,
+    cpu_u: Vec<f32>,
 }
 
 impl IrSolverSession {
@@ -767,7 +759,7 @@ impl IrSolverSession {
             return Err(SimError::InvalidSetup("empty simulation grid".into()));
         }
         let topo = IrTopology::build(grid);
-        let cpu_voltage = topo.seed_voltage.clone();
+        let cpu_u = topo.seed_u.clone();
         let gpu = if let Some(g) = &ctx.gpu {
             let g_eff = compute_sheet_conductance(grid, initial_temp_c);
             let csr = if initial_temp_c.is_some() {
@@ -779,7 +771,7 @@ impl IrSolverSession {
                 g,
                 grid,
                 &topo,
-                &topo.seed_voltage,
+                &topo.seed_u,
                 &g_eff,
                 &csr,
                 config,
@@ -790,7 +782,7 @@ impl IrSolverSession {
         Ok(Self {
             topo,
             gpu,
-            cpu_voltage,
+            cpu_u,
         })
     }
 
@@ -810,13 +802,13 @@ impl IrSolverSession {
             if update_gpu_conductance {
                 gpu_state.update_conductance(&g_eff, &csr);
             }
-            let (it, res) = gpu_state.solve(grid, config, &mut self.cpu_voltage, cancel)?;
+            let (it, res) = gpu_state.solve(grid, config, &mut self.cpu_u, cancel)?;
             (it, res, true)
         } else {
             let (it, res) = solve_ir_drop_cpu(
                 grid,
                 config,
-                &mut self.cpu_voltage,
+                &mut self.cpu_u,
                 &g_eff,
                 &self.topo.fixed_flag,
                 &self.topo.injection_a,
@@ -828,7 +820,7 @@ impl IrSolverSession {
 
         Ok(postprocess_ir_drop(
             grid,
-            &self.cpu_voltage,
+            &self.cpu_u,
             &g_eff,
             &self.topo.net_src_v,
             &csr,
@@ -859,28 +851,39 @@ pub fn solve_ir_drop(
     let g_eff = compute_sheet_conductance(grid, temp_c);
     let csr = build_via_csr(grid, temp_c);
 
-    let mut voltage = if let Some(init_v) = initial_voltage {
-        let mut v = init_v.to_vec();
+    let mut u_pert = if let Some(init_v) = initial_voltage {
+        let mut u: Vec<f32> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                if grid.copper_mask[i] != 0 {
+                    let v_ref = topo.net_src_v.get(&grid.net_id[i]).copied().unwrap_or(0.0);
+                    init_v[i] - v_ref
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         for &(cell, val) in &grid.boundaries.dirichlet_cells {
             let ci = cell as usize;
             if ci < n {
-                v[ci] = val;
+                let v_ref = topo.net_src_v.get(&grid.net_id[ci]).copied().unwrap_or(0.0);
+                u[ci] = val - v_ref;
             }
         }
-        v
+        u
     } else {
-        topo.seed_voltage.clone()
+        topo.seed_u.clone()
     };
 
     let (iterations, residual, used_gpu) = if let Some(gpu) = &ctx.gpu {
-        let mut state = GpuIrDropState::new(gpu, grid, &topo, &voltage, &g_eff, &csr, config);
-        let res = state.solve(grid, config, &mut voltage, cancel)?;
+        let mut state = GpuIrDropState::new(gpu, grid, &topo, &u_pert, &g_eff, &csr, config);
+        let res = state.solve(grid, config, &mut u_pert, cancel)?;
         (res.0, res.1, true)
     } else {
         let res = solve_ir_drop_cpu(
             grid,
             config,
-            &mut voltage,
+            &mut u_pert,
             &g_eff,
             &topo.fixed_flag,
             &topo.injection_a,
@@ -892,7 +895,7 @@ pub fn solve_ir_drop(
 
     Ok(postprocess_ir_drop(
         grid,
-        &voltage,
+        &u_pert,
         &g_eff,
         &topo.net_src_v,
         &csr,
@@ -906,10 +909,10 @@ pub fn solve_ir_drop(
 fn effective_omega(grid: &SimGrid, requested: f32) -> f32 {
     let n_eff = (grid.nx.max(grid.ny) as f32).max(16.0);
     if n_eff >= 150.0 {
-        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.95);
-        requested.max(omega_opt).clamp(1.0, 1.95)
+        let omega_opt = (2.0 / (1.0 + (std::f32::consts::PI / n_eff).sin())).clamp(1.75, 1.92);
+        requested.max(omega_opt).clamp(1.0, 1.92)
     } else {
-        requested.clamp(1.0, 1.95)
+        requested.clamp(1.0, 1.92)
     }
 }
 
@@ -968,20 +971,20 @@ fn solve_ir_drop_cpu(
                         if my_net == 0 {
                             continue;
                         }
-                        let mut sum_gv = injection_a[idx] * load_factor;
-                        let mut sum_g = 0.0f32;
-
                         // SAFETY: Red-Black parity guarantees no thread writes to any neighbor read here.
                         let v_ro = unsafe {
                             std::slice::from_raw_parts(v_ptr as *const f32, plane * n_layers)
                         };
+                        let u_old = v_ro[idx];
+                        let mut residual = injection_a[idx] * load_factor;
+                        let mut sum_g = 0.0f32;
 
                         let mut add_nb = |nb: usize| {
                             if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
                                 let g_n = g_eff[nb];
                                 let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
                                 sum_g += g_edge;
-                                sum_gv += g_edge * v_ro[nb];
+                                residual += g_edge * (v_ro[nb] - u_old);
                             }
                         };
 
@@ -1004,15 +1007,13 @@ fn solve_ir_drop_cpu(
                             let nb = entry.neighbor as usize;
                             if grid.net_id[nb] == my_net {
                                 sum_g += entry.g_elec;
-                                sum_gv += entry.g_elec * v_ro[nb];
+                                residual += entry.g_elec * (v_ro[nb] - u_old);
                             }
                         }
 
                         if sum_g > 1e-30 {
-                            let v_gs = sum_gv / sum_g;
-                            let v_old = v_ro[idx];
                             unsafe {
-                                *(v_ptr as *mut f32).add(idx) = v_old + omega * (v_gs - v_old);
+                                *(v_ptr as *mut f32).add(idx) = u_old + omega * (residual / sum_g);
                             }
                         }
                     }
@@ -1039,7 +1040,7 @@ fn solve_ir_drop_cpu(
 #[allow(clippy::too_many_arguments)]
 fn postprocess_ir_drop(
     grid: &SimGrid,
-    voltage: &[f32],
+    u_pert: &[f32],
     g_eff: &[f32],
     net_src_v: &HashMap<u32, f32>,
     csr: &ViaCsr,
@@ -1054,6 +1055,18 @@ fn postprocess_ir_drop(
     let plane = nx * ny;
     let dx = grid.cell_size_m;
 
+    let voltage_abs: Vec<f32> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            if grid.copper_mask[i] != 0 && grid.net_id[i] != 0 {
+                let v_ref = net_src_v.get(&grid.net_id[i]).copied().unwrap_or(0.0);
+                v_ref + u_pert[i]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
     let mut voltage_drop_mv = vec![0.0f32; n];
     let mut current_a = vec![0.0f32; n];
     let mut current_density_a_mm2 = vec![0.0f32; n];
@@ -1061,6 +1074,7 @@ fn postprocess_ir_drop(
     let mut power_density_mw_mm3 = vec![0.0f32; n];
 
     // Parallel per-row computation of ΔV, I_cell, J, Joule power, and power density via Rayon.
+    // All voltage differences use perturbation `u_pert` directly to eliminate cancellation error.
     let (max_drop_mv, max_j, total_joule_w, mut element_metrics, trace_j_accum, mut candidates) =
         voltage_drop_mv
             .par_chunks_mut(nx)
@@ -1102,9 +1116,10 @@ fn postprocess_ir_drop(
                         if my_net == 0 {
                             continue;
                         }
-                        let v_c = voltage[idx];
-                        let drop = if let Some(&v_src) = net_src_v.get(&my_net) {
-                            let d = (v_src - v_c).abs() * 1000.0;
+                        let u_c = u_pert[idx];
+                        let v_c = voltage_abs[idx];
+                        let drop = if net_src_v.contains_key(&my_net) {
+                            let d = u_c.abs() * 1000.0;
                             drop_row[x] = d;
                             l_max_drop = l_max_drop.max(d);
                             d
@@ -1122,7 +1137,7 @@ fn postprocess_ir_drop(
                             if grid.copper_mask[nb] != 0 && grid.net_id[nb] == my_net {
                                 let g_n = g_eff[nb];
                                 let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
-                                let dv = v_c - voltage[nb];
+                                let dv = u_c - u_pert[nb];
                                 let i_edge = g_edge * dv;
                                 p_joule += 0.5 * g_edge * dv * dv;
                                 if is_x {
@@ -1151,7 +1166,7 @@ fn postprocess_ir_drop(
                         for entry in &csr.entries[vs..vs + vc] {
                             let nb = entry.neighbor as usize;
                             if grid.net_id[nb] == my_net {
-                                let dv = v_c - voltage[nb];
+                                let dv = u_c - u_pert[nb];
                                 p_joule += 0.5 * entry.g_elec * dv * dv;
                             }
                         }
@@ -1242,7 +1257,7 @@ fn postprocess_ir_drop(
     let kcl_currents: Vec<(ElementId, Option<f32>)> = grid
         .trace_geometries
         .par_iter()
-        .map(|tg| (tg.element_id, compute_trace_kcl_current(grid, tg, voltage, g_eff)))
+        .map(|tg| (tg.element_id, compute_trace_kcl_current(grid, tg, u_pert, g_eff)))
         .collect();
     for (eid, kcl_i) in kcl_currents {
         if let Some(i_val) = kcl_i {
@@ -1258,7 +1273,7 @@ fn postprocess_ir_drop(
             element_metrics.entry(eid).or_default().current_a = Some(j_avg * area_mm2);
         }
     }
-    // Populate per-via vertical current [A] from via barrel conductance * |ΔV|.
+    // Populate per-via vertical current [A] from via barrel conductance * |Δu|.
     for vl in &grid.via_links {
         if vl.via_id == 0 {
             continue;
@@ -1266,7 +1281,7 @@ fn postprocess_ir_drop(
         let a = vl.cell_a as usize;
         let b = vl.cell_b as usize;
         if grid.net_id[a] != 0 && grid.net_id[a] == grid.net_id[b] {
-            let i_via = vl.g_elec_s * (voltage[a] - voltage[b]).abs();
+            let i_via = vl.g_elec_s * (u_pert[a] - u_pert[b]).abs();
             let entry = element_metrics.entry(ElementId::Via(vl.via_id)).or_default();
             entry.current_a = Some(entry.current_a.unwrap_or(0.0).max(i_via));
         }
@@ -1320,7 +1335,7 @@ fn postprocess_ir_drop(
     }
 
     IrDropResult {
-        voltage_v: Arc::new(voltage.to_vec()),
+        voltage_v: Arc::new(voltage_abs),
         voltage_drop_mv: Arc::new(voltage_drop_mv),
         current_a: Arc::new(current_a),
         current_density_a_mm2: Arc::new(current_density_a_mm2),

@@ -68,6 +68,10 @@ pub struct SimGrid {
     pub trace_cross_section_mm2: std::collections::HashMap<ElementId, f32>,
     /// Trace & arc centerlines for exact discrete KCL cross-section flux integration (`I_trace [A]`).
     pub trace_geometries: Vec<TraceGeometry>,
+    /// Lookup mapping physical pad ID -> owning footprint ID for component thermal aggregation.
+    pub pad_to_footprint: std::collections::HashMap<u32, u32>,
+    /// `(footprint_id, center_cell_idx)` pairs for non-DNP footprints inside grid bounds.
+    pub footprint_center_cell: Vec<(u32, usize)>,
     pub boundaries: BoundaryNodeLists,
     pub warnings: Vec<String>,
     /// Base copper conductivity at 20 °C [S/m].
@@ -491,6 +495,31 @@ impl SimGrid {
             }
         }
 
+        let pad_to_footprint: std::collections::HashMap<u32, u32> = project
+            .pads
+            .iter()
+            .map(|p| (p.id, p.footprint_id))
+            .collect();
+        let plane_size_fp = nx * ny;
+        let footprint_center_cell: Vec<(u32, usize)> = project
+            .footprints
+            .iter()
+            .filter(|fp| !fp.dnp)
+            .filter_map(|fp| {
+                let cx = ((fp.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+                let cy = ((fp.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+                if cx >= 0 && cy >= 0 && cx < nx as isize && cy < ny as isize {
+                    let l = layer_names
+                        .iter()
+                        .position(|n| n == &fp.layer_name)
+                        .unwrap_or(0);
+                    Some((fp.id, l * plane_size_fp + cy as usize * nx + cx as usize))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         let mut grid = Self {
             nx,
             ny,
@@ -509,6 +538,8 @@ impl SimGrid {
             via_links,
             trace_cross_section_mm2,
             trace_geometries,
+            pad_to_footprint,
+            footprint_center_cell,
             boundaries: BoundaryNodeLists::default(),
             warnings,
             sigma_cu_20: cu.electrical_conductivity_s_m as f32,
@@ -521,6 +552,73 @@ impl SimGrid {
         };
         grid.remap_boundaries(project);
         Ok(grid)
+    }
+
+    /// Returns all rasterized same-net copper cell indices covered by `pad` (falling back to
+    /// the pad center cell if the pad is smaller than one grid cell).
+    pub fn find_pad_cells(&self, pad: &pcb_core::Pad) -> Vec<u32> {
+        let nx = self.nx;
+        let ny = self.ny;
+        let plane_size = nx * ny;
+        let min_xy = self.origin_mm;
+        let cell_mm = self.cell_size_mm;
+        let l = pad
+            .layers
+            .iter()
+            .find_map(|ln| self.layer_names.iter().position(|n| n == ln))
+            .unwrap_or(0);
+        let hx = (pad.size_mm[0] * 0.5).max(cell_mm * 0.5);
+        let hy = (pad.size_mm[1] * 0.5).max(cell_mm * 0.5);
+        let (sr, cr) = (-pad.rotation_deg).to_radians().sin_cos();
+        let extent = hx.max(hy);
+        let ix0 = ((pad.pos_mm[0] - extent - min_xy[0]) / cell_mm)
+            .floor()
+            .max(0.0) as usize;
+        let ix1 = ((pad.pos_mm[0] + extent - min_xy[0]) / cell_mm)
+            .ceil()
+            .min((nx - 1) as f32) as usize;
+        let iy0 = ((pad.pos_mm[1] - extent - min_xy[1]) / cell_mm)
+            .floor()
+            .max(0.0) as usize;
+        let iy1 = ((pad.pos_mm[1] + extent - min_xy[1]) / cell_mm)
+            .ceil()
+            .min((ny - 1) as f32) as usize;
+        let is_round = matches!(
+            pad.shape,
+            pcb_core::PadShape::Circle | pcb_core::PadShape::Oval
+        );
+        let mut cells = Vec::new();
+        for iy in iy0..=iy1 {
+            let py = min_xy[1] + (iy as f32 + 0.5) * cell_mm;
+            let dy = py - pad.pos_mm[1];
+            for ix in ix0..=ix1 {
+                let px = min_xy[0] + (ix as f32 + 0.5) * cell_mm;
+                let dx = px - pad.pos_mm[0];
+                let lx = dx * cr - dy * sr;
+                let ly = dx * sr + dy * cr;
+                let inside = if is_round {
+                    (lx / hx.max(1e-4)).powi(2) + (ly / hy.max(1e-4)).powi(2) <= 1.0
+                } else {
+                    lx.abs() <= hx && ly.abs() <= hy
+                };
+                if inside {
+                    let idx = l * plane_size + iy * nx + ix;
+                    if self.copper_mask[idx] != 0
+                        && (pad.net_id == 0 || self.net_id[idx] == pad.net_id)
+                    {
+                        cells.push(idx as u32);
+                    }
+                }
+            }
+        }
+        if cells.is_empty() {
+            let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
+            let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
+            if cx >= 0 && cy >= 0 && cx < nx as isize && cy < ny as isize {
+                cells.push((l * plane_size + cy as usize * nx + cx as usize) as u32);
+            }
+        }
+        cells
     }
 
     /// Re-maps voltage sources, current loads/sinks, and component TDP onto an existing
@@ -547,70 +645,17 @@ impl SimGrid {
         };
 
         let find_pad_cells = |pad_id: u32| -> Vec<u32> {
-            let Some(pad) = project.pads.iter().find(|p| p.id == pad_id) else {
-                return Vec::new();
-            };
-            let l = pad
-                .layers
+            project
+                .pads
                 .iter()
-                .find_map(|ln| layer_idx_of(ln))
-                .unwrap_or(0);
-            let hx = (pad.size_mm[0] * 0.5).max(cell_mm * 0.5);
-            let hy = (pad.size_mm[1] * 0.5).max(cell_mm * 0.5);
-            let (sr, cr) = (-pad.rotation_deg).to_radians().sin_cos();
-            let extent = hx.max(hy);
-            let ix0 = ((pad.pos_mm[0] - extent - min_xy[0]) / cell_mm)
-                .floor()
-                .max(0.0) as usize;
-            let ix1 = ((pad.pos_mm[0] + extent - min_xy[0]) / cell_mm)
-                .ceil()
-                .min((nx - 1) as f32) as usize;
-            let iy0 = ((pad.pos_mm[1] - extent - min_xy[1]) / cell_mm)
-                .floor()
-                .max(0.0) as usize;
-            let iy1 = ((pad.pos_mm[1] + extent - min_xy[1]) / cell_mm)
-                .ceil()
-                .min((ny - 1) as f32) as usize;
-            let is_round = matches!(
-                pad.shape,
-                pcb_core::PadShape::Circle | pcb_core::PadShape::Oval
-            );
-            let mut cells = Vec::new();
-            for iy in iy0..=iy1 {
-                let py = min_xy[1] + (iy as f32 + 0.5) * cell_mm;
-                let dy = py - pad.pos_mm[1];
-                for ix in ix0..=ix1 {
-                    let px = min_xy[0] + (ix as f32 + 0.5) * cell_mm;
-                    let dx = px - pad.pos_mm[0];
-                    let lx = dx * cr - dy * sr;
-                    let ly = dx * sr + dy * cr;
-                    let inside = if is_round {
-                        (lx / hx.max(1e-4)).powi(2) + (ly / hy.max(1e-4)).powi(2) <= 1.0
-                    } else {
-                        lx.abs() <= hx && ly.abs() <= hy
-                    };
-                    if inside {
-                        let idx = l * plane_size + iy * nx + ix;
-                        if self.copper_mask[idx] != 0
-                            && (pad.net_id == 0 || self.net_id[idx] == pad.net_id)
-                        {
-                            cells.push(idx as u32);
-                        }
-                    }
-                }
-            }
-            if cells.is_empty() {
-                let cx = ((pad.pos_mm[0] - min_xy[0]) / cell_mm).floor() as isize;
-                let cy = ((pad.pos_mm[1] - min_xy[1]) / cell_mm).floor() as isize;
-                if cx >= 0 && cy >= 0 && cx < nx as isize && cy < ny as isize {
-                    cells.push((l * plane_size + cy as usize * nx + cx as usize) as u32);
-                }
-            }
-            cells
+                .find(|p| p.id == pad_id)
+                .map(|p| self.find_pad_cells(p))
+                .unwrap_or_default()
         };
 
         let mut seen_net_voltage: std::collections::HashMap<u32, (f32, String)> =
             std::collections::HashMap::new();
+        let mut conflict_warnings: Vec<String> = Vec::new();
         for vs in &project.boundary_conditions.voltage_sources {
             if !vs.enabled {
                 continue;
@@ -618,7 +663,7 @@ impl SimGrid {
             if vs.net_id != 0 {
                 if let Some((prev_v, prev_name)) = seen_net_voltage.get(&vs.net_id) {
                     if (prev_v - vs.voltage_v).abs() > 1e-3 {
-                        self.warnings.push(format!(
+                        conflict_warnings.push(format!(
                             "Conflicting voltage sources on net '{}' (#{}): '{}' ({:.2} V) vs '{}' ({:.2} V) — causes a direct copper short.",
                             project.net_name(vs.net_id),
                             vs.net_id,
@@ -683,6 +728,7 @@ impl SimGrid {
                 }
             }
         }
+        self.warnings.extend(conflict_warnings);
 
         for fp in &project.footprints {
             if fp.power_dissipation_w <= 1e-6 || fp.dnp {

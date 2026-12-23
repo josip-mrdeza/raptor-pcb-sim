@@ -26,10 +26,14 @@ pub fn parse_si_value(raw: &str, kind: SiUnitKind) -> Option<f64> {
         return None;
     }
 
-    // Handle TVS / Zener shorthand tokens like `SMBJ33A`, `SMAJ15CA`, `BZX84C5V1`, `MMSZ5231B`.
+    // Handle TVS / Zener shorthand tokens like `SMBJ33A`, `SMAJ15CA`, `BZX84C5V1`, `BZT52C15`, `MMSZ5231B`.
     if kind == SiUnitKind::Volts {
         let up = cleaned.to_ascii_uppercase();
-        for pfx in ["SMBJ", "SMAJ", "SMCJ", "P6KE", "1.5KE", "BZX84C", "BZX55C", "MMSZ"] {
+        for pfx in [
+            "SMBJ", "SMAJ", "SMCJ", "P6KE", "1.5KE", "BZX84C", "BZX55C", "BZX384C", "BZX384B",
+            "BZT52C", "BZT52B", "MMSZ", "MMBZ", "SZMMBZ", "SMAZ", "SMBZ", "1N47", "1N52",
+            "PESD", "TPD",
+        ] {
             if let Some(rest) = up.strip_prefix(pfx) {
                 let digits: String = rest
                     .chars()
@@ -243,6 +247,13 @@ pub enum ExtractedKind {
         v_br: Option<f64>,
         bidirectional: bool,
     },
+    MultiDiode {
+        is_a: f64,
+        n_ideality: f64,
+        r_series: f64,
+        common_pin_idx: usize,
+        common_is_cathode: bool,
+    },
     Mosfet {
         is_pmos: bool,
         gate_pin_idx: usize,
@@ -328,6 +339,107 @@ fn lookup_prop_si(fp: &Footprint, keys: &[&str], kind: SiUnitKind) -> Option<f64
         }
     }
     None
+}
+
+struct DiodeClassInfo {
+    is_led: bool,
+    is_schottky: bool,
+    is_tvs: bool,
+    bidirectional: bool,
+    bom_mismatch_warning: bool,
+    v_br: Option<f64>,
+    pin_map: HashMap<String, String>,
+}
+
+fn parse_sim_pin_map(fp: &Footprint) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(raw) = fp.properties.get("Sim.PinMap") else {
+        return map;
+    };
+    for pair in raw.split(',') {
+        if let Some((num, name)) = pair.split_once('=') {
+            let n = num.trim();
+            let nm = name.trim();
+            if !n.is_empty() && !nm.is_empty() {
+                map.insert(n.to_string(), nm.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn classify_diode_footprint(fp: &Footprint, sym: &str, val: &str, val_low: &str) -> DiodeClassInfo {
+    let sym_desc = fp
+        .properties
+        .get("Sim.SymbolDesc")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let pin_map = parse_sim_pin_map(fp);
+
+    let is_led = sym.contains("led") || val_low.contains("led") || sym_desc.contains("led");
+    let is_schottky = sym.contains("schottky")
+        || sym_desc.contains("schottky")
+        || val_low.contains("ss3")
+        || val_low.contains("ss5")
+        || val_low.contains("ss1")
+        || val_low.contains("bat54")
+        || val_low.contains("mbr")
+        || val_low.contains("b5819")
+        || val_low.contains("1n58");
+    let is_tvs = val_low.contains("smbj")
+        || val_low.contains("smaj")
+        || val_low.contains("smcj")
+        || val_low.contains("p6ke")
+        || val_low.contains("tvs")
+        || sym.contains("tvs")
+        || sym_desc.contains("transient-voltage-suppression")
+        || sym_desc.contains("tvs");
+    let is_zener = is_tvs
+        || sym.contains("zener")
+        || sym_desc.contains("zener")
+        || val_low.contains("bzx")
+        || val_low.contains("bzt52")
+        || val_low.contains("mmbz")
+        || val_low.contains("mmsz")
+        || val_low.contains("smaz")
+        || val_low.contains("smbz")
+        || val_low.contains("1n47")
+        || val_low.contains("zener");
+
+    let sym_has_a1_a2 = pin_map.values().any(|v| v.eq_ignore_ascii_case("A1"))
+        && pin_map.values().any(|v| v.eq_ignore_ascii_case("A2"))
+        && !pin_map.values().any(|v| v.eq_ignore_ascii_case("K"));
+    let sym_says_bidir =
+        sym_desc.contains("bidirectional") || sym.contains("bidirectional") || sym_has_a1_a2;
+    let val_says_bidir = val_low.contains("ca") || val_low.contains("bidir");
+    let val_says_unidir = is_tvs
+        && !val_says_bidir
+        && val_low.ends_with('a')
+        && val_low
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| c.is_ascii_digit());
+    let bidirectional = is_tvs && (val_says_bidir || sym_says_bidir);
+    let bom_mismatch_warning = is_tvs && sym_says_bidir && val_says_unidir;
+
+    let v_br = if is_zener {
+        lookup_prop_si(fp, &["Vbr", "Vz"], SiUnitKind::Volts)
+            .or_else(|| parse_si_value(val, SiUnitKind::Volts))
+            .map(|v| v.clamp(2.0, 200.0))
+    } else {
+        None
+    };
+
+    DiodeClassInfo {
+        is_led,
+        is_schottky,
+        is_tvs,
+        bidirectional,
+        bom_mismatch_warning,
+        v_br,
+        pin_map,
+    }
 }
 
 /// Returns a concise human-readable electrical model badge for the Inspector UI (O(1) per footprint).
@@ -429,24 +541,13 @@ pub fn describe_footprint_electrical_model(project: &PcbProject, fp: &Footprint)
         return Some(format!("Inductor ({}, DCR {})", fmt_si(l_h, "H"), fmt_si(dcr_ohm, "Ω")));
     }
     if pfx == "D" || sym.contains(":d_") || sym == "device:d" || sym.contains(":led") || sym.contains("diode") {
-        let is_tvs = val_low.contains("smbj")
-            || val_low.contains("smaj")
-            || val_low.contains("smcj")
-            || val_low.contains("p6ke")
-            || val_low.contains("tvs")
-            || sym.contains("tvs");
-        let is_zener = is_tvs || sym.contains("zener") || val_low.contains("bzx") || val_low.contains("zener");
-        let bidirectional = is_tvs && (val_low.contains("ca") || sym.contains("bidirectional"));
-        let v_br = if is_zener {
-            lookup_prop_si(fp, &["Vbr", "Vz"], SiUnitKind::Volts)
-                .or_else(|| parse_si_value(val, SiUnitKind::Volts))
-                .map(|v| v.clamp(2.0, 200.0))
-        } else {
-            None
-        };
-        return Some(if bidirectional {
-            format!("Bidirectional TVS (Vbr {:.1} V)", v_br.unwrap_or(33.0))
-        } else if let Some(vb) = v_br {
+        let info = classify_diode_footprint(fp, &sym, val, &val_low);
+        if info.is_led && lpins.len() >= 3 {
+            return Some(format!("Multi-Channel LED ({} pins)", lpins.len()));
+        }
+        return Some(if info.bidirectional {
+            format!("Bidirectional TVS (Vbr {:.1} V)", info.v_br.unwrap_or(33.0))
+        } else if let Some(vb) = info.v_br {
             format!("Zener / TVS (Vbr {vb:.1} V)")
         } else {
             "Diode (Shockley + body model)".to_string()
@@ -802,45 +903,79 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
 
         // Diode / Schottky / LED / Zener / TVS
         if pfx == "D" || sym.contains(":d_") || sym == "device:d" || sym.contains(":led") || sym.contains("diode") {
-            let is_led = sym.contains("led") || val_low.contains("led");
-            let is_schottky = sym.contains("schottky")
-                || val_low.contains("ss3")
-                || val_low.contains("ss5")
-                || val_low.contains("ss1")
-                || val_low.contains("bat54")
-                || val_low.contains("mbr")
-                || val_low.contains("b5819")
-                || val_low.contains("1n58");
-            let is_tvs = val_low.contains("smbj")
-                || val_low.contains("smaj")
-                || val_low.contains("smcj")
-                || val_low.contains("p6ke")
-                || val_low.contains("tvs")
-                || sym.contains("tvs");
-            let is_zener = is_tvs || sym.contains("zener") || val_low.contains("bzx") || val_low.contains("zener");
-            let bidirectional = is_tvs && (val_low.contains("ca") || sym.contains("bidirectional"));
-
-            let (is_a, n_ideality, r_series) = if is_led {
+            let info = classify_diode_footprint(fp, &sym, val, &val_low);
+            let (is_a, n_ideality, r_series) = if info.is_led {
                 (1e-18, 2.0, 2.0)
-            } else if is_schottky {
+            } else if info.is_schottky {
                 (1e-6, 1.15, 0.08)
             } else {
                 (1e-12, 1.4, 0.12)
             };
-            let v_br = if is_zener {
-                lookup_prop_si(fp, &["Vbr", "Vz"], SiUnitKind::Volts)
-                    .or_else(|| parse_si_value(val, SiUnitKind::Volts))
-                    .map(|v| v.clamp(2.0, 200.0))
-            } else {
-                None
-            };
 
-            // KiCad standard: pin 1 = Cathode (K), pin 2 = Anode (A) for `Device:D`.
+            if info.bom_mismatch_warning {
+                warnings.push(format!(
+                    "TVS '{}' uses bidirectional KiCad symbol '{}' (pins A1/A2) with unidirectional part value '{}' — modeling as bidirectional per schematic symbol; verify BOM (e.g. CA suffix vs. unidirectional symbol).",
+                    fp.reference,
+                    fp.symbol_lib_id.as_deref().unwrap_or("Device:D_TVS"),
+                    fp.value
+                ));
+            }
+
+            // Multi-pin RGB / dual LEDs: preserve all logical pins instead of truncating to 2.
+            if info.is_led && comp_pins.len() >= 3 {
+                let mut common_pin_idx = 0usize;
+                let mut common_is_cathode = !sym.contains("argb");
+                let mut found_common = false;
+                for (pi, cp) in comp_pins.iter().enumerate() {
+                    if let Some(pname) = info.pin_map.get(&cp.pin_number) {
+                        let up = pname.to_ascii_uppercase();
+                        if matches!(up.as_str(), "K" | "C" | "CATHODE") {
+                            common_pin_idx = pi;
+                            common_is_cathode = true;
+                            found_common = true;
+                            break;
+                        } else if matches!(up.as_str(), "A" | "ANODE") {
+                            common_pin_idx = pi;
+                            common_is_cathode = false;
+                            found_common = true;
+                            break;
+                        }
+                    }
+                }
+                if !found_common {
+                    common_pin_idx = 0;
+                    common_is_cathode = sym.contains("krgb") || sym.contains("k_") || !sym.contains("argb");
+                }
+                n_d += 1;
+                components.push(ExtractedComponent {
+                    footprint_id: fp.id,
+                    reference: fp.reference.clone(),
+                    value: fp.value.clone(),
+                    kind: ExtractedKind::MultiDiode {
+                        is_a,
+                        n_ideality,
+                        r_series,
+                        common_pin_idx,
+                        common_is_cathode,
+                    },
+                    pins: comp_pins,
+                });
+                continue;
+            }
+
+            // Resolve 2-pin anode/cathode via schematic `Sim.PinMap` first, then pin numbers,
+            // then KiCad standard (pin 1 = Cathode K, pin 2 = Anode A).
+            let pin_is_role = |p: &ComponentPin, roles: &[&str]| -> bool {
+                info.pin_map
+                    .get(&p.pin_number)
+                    .is_some_and(|nm| roles.iter().any(|r| nm.eq_ignore_ascii_case(r)))
+                    || roles.iter().any(|r| p.pin_number.eq_ignore_ascii_case(r))
+            };
             let (anode, cathode) = match (
-                comp_pins.iter().position(|p| p.pin_number.eq_ignore_ascii_case("A")),
-                comp_pins.iter().position(|p| p.pin_number.eq_ignore_ascii_case("K")),
+                comp_pins.iter().position(|p| pin_is_role(p, &["A", "ANODE"])),
+                comp_pins.iter().position(|p| pin_is_role(p, &["K", "C", "CATHODE"])),
             ) {
-                (Some(a), Some(k)) => (comp_pins[a].clone(), comp_pins[k].clone()),
+                (Some(a), Some(k)) if a != k => (comp_pins[a].clone(), comp_pins[k].clone()),
                 _ => {
                     let p1_is_k = comp_pins[0].pin_number == "1";
                     if p1_is_k {
@@ -859,11 +994,12 @@ pub fn extract_circuit_from_project(project: &PcbProject) -> ExtractedCircuit {
                     is_a,
                     n_ideality,
                     r_series,
-                    v_br,
-                    bidirectional,
+                    v_br: info.v_br,
+                    bidirectional: info.bidirectional,
                 },
                 pins: vec![anode, cathode],
             });
+            let _ = info.is_tvs;
         }
     }
 

@@ -174,6 +174,7 @@ fn test_end_to_end_demo_board_workflow() {
         FieldQuantity::VoltageDropMv,
         0,
         ColormapKind::Inferno,
+        pcb_core::HeatmapScaleMode::AutoPercentile,
         Some(&png_path),
         true,
     )

@@ -563,6 +563,10 @@ pub fn solve_coupled_thermal(
         mm
     };
 
+    if let Some(ir) = last_ir.as_mut() {
+        ir.element_metrics = build_element_metrics(grid, &temp, Some(ir));
+    }
+
     Ok(ThermalResult {
         final_temp_c: temp,
         max_temp_c: max_t,
@@ -593,52 +597,43 @@ pub fn solve_coupled_thermal_with_mna(
     let mut mna_res = crate::mna::solve_transient_mna(project, mna_cfg, cancel)?;
 
     // Build an updated boundary copy:
-    // 1. Augment unset manual TDP with MNA RMS losses.
+    // 1. Augment unset manual TDP with MNA RMS losses (spread across all pad cells).
     // 2. Drive passively-fed nets (without explicit VoltageSource) from MNA pad voltages & currents.
     let mut grid_for_solve = grid.clone();
-    let plane = grid_for_solve.nx * grid_for_solve.ny;
-    let pad_cell_of = |pad: &pcb_core::Pad| -> Option<u32> {
-        let cx = ((pad.pos_mm[0] - grid_for_solve.origin_mm[0]) / grid_for_solve.cell_size_mm)
-            .floor() as isize;
-        let cy = ((pad.pos_mm[1] - grid_for_solve.origin_mm[1]) / grid_for_solve.cell_size_mm)
-            .floor() as isize;
-        if cx >= 0 && cy >= 0 && cx < grid_for_solve.nx as isize && cy < grid_for_solve.ny as isize {
-            let l = pad
-                .layers
-                .iter()
-                .find_map(|ln| grid_for_solve.layer_names.iter().position(|n| n == ln))
-                .unwrap_or(0);
-            Some((l * plane + cy as usize * grid_for_solve.nx + cx as usize) as u32)
-        } else {
-            None
-        }
-    };
 
     if !mna_res.component_power_w.is_empty() {
-        let mut comp_cell_counts: HashMap<u32, usize> = HashMap::new();
-        for pad in &project.pads {
-            if mna_res.component_power_w.contains_key(&pad.footprint_id)
-                && pad_cell_of(pad).is_some()
-            {
-                *comp_cell_counts.entry(pad.footprint_id).or_default() += 1;
-            }
-        }
+        let mut comp_cells: HashMap<u32, Vec<u32>> = HashMap::new();
         for pad in &project.pads {
             let Some(&p_mna) = mna_res.component_power_w.get(&pad.footprint_id) else {
                 continue;
             };
+            if p_mna < 1e-5 {
+                continue;
+            }
             let manual_tdp = project
                 .footprints
                 .iter()
                 .find(|f| f.id == pad.footprint_id)
                 .map(|f| f.power_dissipation_w)
                 .unwrap_or(0.0);
-            if manual_tdp > 1e-4 || p_mna < 1e-5 {
+            if manual_tdp > 1e-4 {
                 continue;
             }
-            let cnt = comp_cell_counts.get(&pad.footprint_id).copied().unwrap_or(1) as f32;
-            if let Some(idx) = pad_cell_of(pad) {
-                grid_for_solve.boundaries.component_power_w[idx as usize] += (p_mna / cnt).min(5.0);
+            comp_cells
+                .entry(pad.footprint_id)
+                .or_default()
+                .extend(grid_for_solve.find_pad_cells(pad));
+        }
+        for (fid, mut cells) in comp_cells {
+            cells.sort_unstable();
+            cells.dedup();
+            if cells.is_empty() {
+                continue;
+            }
+            let p_mna = mna_res.component_power_w.get(&fid).copied().unwrap_or(0.0);
+            let p_per_cell = (p_mna / cells.len() as f32).min(5.0);
+            for cell in cells {
+                grid_for_solve.boundaries.component_power_w[cell as usize] += p_per_cell;
             }
         }
     }
@@ -664,20 +659,43 @@ pub fn solve_coupled_thermal_with_mna(
         .filter(|n| n.hint == pcb_core::NetClassHint::Ground)
         .map(|n| n.id)
         .collect();
-    let existing_dirichlet_cells: std::collections::HashSet<u32> = grid_for_solve
+    let mut dirichlet_set: std::collections::HashSet<u32> = grid_for_solve
         .boundaries
         .dirichlet_cells
         .iter()
         .map(|&(c, _)| c)
         .collect();
 
-    // Group routed pads per passively-fed net and pick the highest-voltage pad as supply anchor.
-    let mut net_anchor: HashMap<u32, (u32, f32)> = HashMap::new();
+    // Compute peak |I| per passively-fed net so noisy high-Z signal nets (< 5 mA) are skipped.
+    let mut net_max_pad_i: HashMap<u32, f32> = HashMap::new();
     for pad in &project.pads {
         if pad.net_id == 0
             || ground_nets.contains(&pad.net_id)
             || explicit_vs_nets.contains(&pad.net_id)
         {
+            continue;
+        }
+        if let Some(&i_pad) = mna_res.pad_currents_a.get(&pad.id)
+            && i_pad.is_finite()
+        {
+            net_max_pad_i
+                .entry(pad.net_id)
+                .and_modify(|cur| *cur = cur.max(i_pad.abs()))
+                .or_insert(i_pad.abs());
+        }
+    }
+
+    // Group routed pads per active passively-fed net (>= 5 mA) and pick highest-voltage pad as supply anchor.
+    let mut net_anchor_pad: HashMap<u32, (&pcb_core::Pad, f32)> = HashMap::new();
+    for pad in &project.pads {
+        if pad.net_id == 0
+            || ground_nets.contains(&pad.net_id)
+            || explicit_vs_nets.contains(&pad.net_id)
+            || explicit_load_pads.contains(&pad.id)
+        {
+            continue;
+        }
+        if net_max_pad_i.get(&pad.net_id).copied().unwrap_or(0.0) < 5e-3 {
             continue;
         }
         let Some(&v_pad) = mna_res.pad_voltages_v.get(&pad.id) else {
@@ -686,49 +704,63 @@ pub fn solve_coupled_thermal_with_mna(
         if !v_pad.is_finite() || v_pad.abs() <= 1e-3 {
             continue;
         }
-        let Some(cell) = pad_cell_of(pad) else {
-            continue;
-        };
-        if grid_for_solve.copper_mask[cell as usize] == 0 {
+        let cells = grid_for_solve.find_pad_cells(pad);
+        if !cells
+            .iter()
+            .any(|&c| grid_for_solve.copper_mask[c as usize] != 0)
+        {
             continue;
         }
-        net_anchor
+        net_anchor_pad
             .entry(pad.net_id)
             .and_modify(|cur| {
                 if v_pad > cur.1 {
-                    *cur = (cell, v_pad);
+                    *cur = (pad, v_pad);
                 }
             })
-            .or_insert((cell, v_pad));
+            .or_insert((pad, v_pad));
     }
+
     let mut synthetic_load_idx = project.boundary_conditions.current_loads.len();
-    for (&nid, &(cell, v_pad)) in &net_anchor {
-        if !existing_dirichlet_cells.contains(&cell) {
-            grid_for_solve.boundaries.dirichlet_cells.push((cell, v_pad));
+    for (&nid, &(anchor_pad, v_pad)) in &net_anchor_pad {
+        for cell in grid_for_solve.find_pad_cells(anchor_pad) {
+            if grid_for_solve.copper_mask[cell as usize] != 0 && dirichlet_set.insert(cell) {
+                grid_for_solve.boundaries.dirichlet_cells.push((cell, v_pad));
+            }
         }
-        // Inject settled component pad currents (opposite sign: MNA `i_in` enters component from copper).
+        // Inject settled component pad currents spread across full pad area (opposite sign:
+        // MNA `i_into_comp` enters component from copper).
         for pad in &project.pads {
-            if pad.net_id != nid || explicit_load_pads.contains(&pad.id) {
+            if pad.net_id != nid || pad.id == anchor_pad.id || explicit_load_pads.contains(&pad.id)
+            {
                 continue;
             }
             let Some(&i_into_comp) = mna_res.pad_currents_a.get(&pad.id) else {
                 continue;
             };
-            if !i_into_comp.is_finite() || i_into_comp.abs() < 1e-3 {
+            if !i_into_comp.is_finite() || i_into_comp.abs() < 5e-3 {
                 continue;
             }
-            if let Some(pcell) = pad_cell_of(pad)
-                && pcell != cell
-                && grid_for_solve.copper_mask[pcell as usize] != 0
-            {
+            let target_cells: Vec<u32> = grid_for_solve
+                .find_pad_cells(pad)
+                .into_iter()
+                .filter(|c| {
+                    grid_for_solve.copper_mask[*c as usize] != 0 && !dirichlet_set.contains(c)
+                })
+                .collect();
+            if target_cells.is_empty() {
+                continue;
+            }
+            let per_cell = -i_into_comp / target_cells.len() as f32;
+            for pcell in target_cells {
                 grid_for_solve.boundaries.current_injections.push((
                     pcell,
-                    -i_into_comp,
+                    per_cell,
                     nid,
                     synthetic_load_idx,
                 ));
-                synthetic_load_idx += 1;
             }
+            synthetic_load_idx += 1;
         }
     }
 
@@ -830,17 +862,26 @@ pub fn solve_coupled_thermal_with_mna(
             }
         }
     }
-    let temp_metrics = build_element_metrics(&grid_for_solve, &res.final_temp_c, res.last_ir.as_ref());
-    for (eid, m) in temp_metrics {
+    let mut temp_metrics =
+        build_element_metrics(&grid_for_solve, &res.final_temp_c, res.last_ir.as_ref());
+    for (&fid, &p_w) in &mna_res.component_power_w {
+        let e = temp_metrics.entry(ElementId::Footprint(fid)).or_default();
+        let p_mw = p_w * 1000.0;
+        e.power_loss_mw = Some(e.power_loss_mw.unwrap_or(0.0).max(p_mw));
+    }
+    for (eid, m) in &temp_metrics {
         if let Some(t_pk) = m.temp_c {
             let ew = mna_res
                 .circuit_ts
                 .elements
-                .entry(eid)
+                .entry(*eid)
                 .or_insert_with(ElementWaveform::default);
             ew.temp_c.push((0.0, config.env.ambient_c as f64));
             ew.temp_c.push((t_end, t_pk as f64));
         }
+    }
+    if let Some(ir) = &mut res.last_ir {
+        ir.element_metrics = temp_metrics;
     }
 
     res.mna = Some(mna_res);
@@ -933,6 +974,45 @@ fn build_element_metrics(
         let e = element_metrics.entry(eid).or_default();
         e.temp_c = Some(e.temp_c.unwrap_or(f32::NEG_INFINITY).max(t));
     }
+
+    // Roll up per-pad metrics into owning `ElementId::Footprint(fid)` entries.
+    let pad_rollups: Vec<(u32, ElementMetrics)> = element_metrics
+        .iter()
+        .filter_map(|(eid, m)| {
+            if let ElementId::Pad(pid) = eid
+                && let Some(&fid) = grid.pad_to_footprint.get(pid)
+            {
+                Some((fid, *m))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (fid, m) in pad_rollups {
+        let e = element_metrics.entry(ElementId::Footprint(fid)).or_default();
+        if let Some(t) = m.temp_c {
+            e.temp_c = Some(e.temp_c.unwrap_or(f32::NEG_INFINITY).max(t));
+        }
+        if let Some(j) = m.current_density_a_mm2 {
+            e.current_density_a_mm2 = Some(e.current_density_a_mm2.unwrap_or(0.0).max(j));
+        }
+        if let Some(vd) = m.voltage_drop_mv {
+            e.voltage_drop_mv = Some(e.voltage_drop_mv.unwrap_or(0.0).max(vd));
+        }
+        if let Some(pmw) = m.power_loss_mw {
+            e.power_loss_mw = Some(e.power_loss_mw.unwrap_or(0.0) + pmw);
+        }
+    }
+
+    // Also include package center temperature for components dissipating body TDP.
+    for &(fid, cell) in &grid.footprint_center_cell {
+        if cell < temp.len() {
+            let t = temp[cell];
+            let e = element_metrics.entry(ElementId::Footprint(fid)).or_default();
+            e.temp_c = Some(e.temp_c.unwrap_or(f32::NEG_INFINITY).max(t));
+        }
+    }
+
     element_metrics
 }
 

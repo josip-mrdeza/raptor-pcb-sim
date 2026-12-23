@@ -9,9 +9,9 @@ use axum::Router;
 use axum::response::Json as AxumJson;
 use axum::routing::get;
 use pcb_core::{
-    CancellationToken, ColormapKind, CurrentLoad, ElementId, FieldQuantity, LoadWaveform,
-    NetClassHint, Probe, ProbeAggregation, ProbeScope, VoltageSource, downsample_lttb,
-    export_pin_csv,
+    CancellationToken, ColormapKind, CurrentLoad, ElementId, FieldQuantity, HeatmapScaleMode,
+    LoadWaveform, NetClassHint, Probe, ProbeAggregation, ProbeScope, VoltageSource,
+    downsample_lttb, export_pin_csv,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
@@ -553,6 +553,9 @@ pub struct RenderHeatmapPngParams {
     pub layer: usize,
     #[serde(default)]
     pub colormap: Option<String>,
+    /// Scale mode: `"auto"`/`"percentile"` (P99.5, default) or `"full"`.
+    #[serde(default)]
+    pub scale_mode: Option<String>,
     #[serde(default)]
     pub out_path: Option<String>,
     #[serde(default)]
@@ -2418,6 +2421,10 @@ impl RaptorMcpServer {
                 .ok_or("No solved SimGrid available; run run_ir_drop or run_coupled_electro_thermal first.")?;
             let field = parse_field_quantity(&p.field)?;
             let cmap = parse_colormap(p.colormap.as_deref());
+            let scale_mode = match p.scale_mode.as_deref().unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+                "full" | "full_range" | "minmax" => HeatmapScaleMode::FullRange,
+                _ => HeatmapScaleMode::AutoPercentile,
+            };
             heatmap_png::render_heatmap_png(
                 grid,
                 sess.last_thermal.as_ref(),
@@ -2425,6 +2432,7 @@ impl RaptorMcpServer {
                 field,
                 p.layer,
                 cmap,
+                scale_mode,
                 out_path.as_deref(),
                 p.return_base64,
             )
@@ -2442,6 +2450,7 @@ impl RaptorMcpServer {
                     "field": hm.field,
                     "unit": hm.unit,
                     "min": round3(hm.min_val),
+                    "scale_max": round3(hm.scale_max_val),
                     "max": round3(hm.max_val),
                 });
                 let mut blocks = vec![ContentBlock::text(serde_json::to_string(&meta).unwrap_or_default())];

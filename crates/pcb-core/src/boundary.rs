@@ -324,9 +324,42 @@ impl BoundaryConditions {
                 .map(|p| p.id)
         };
 
+        // Precompute ground nets and nets pulled to ground via a 2-pin resistor (used to identify
+        // passively-biased reverse-polarity PMOS gates such as Q1/Q2 without collapsing MCU switches).
+        let ground_net_ids: HashSet<u32> = project
+            .nets
+            .iter()
+            .filter(|n| n.hint == NetClassHint::Ground)
+            .map(|n| n.id)
+            .collect();
+        let mut resistor_to_gnd_nets: HashSet<u32> = HashSet::new();
+        for fp in &project.footprints {
+            if fp.dnp {
+                continue;
+            }
+            let pfx: String = fp
+                .reference
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if pfx != "R" {
+                continue;
+            }
+            let lpins = fp.logical_pins(&project.pads);
+            if lpins.len() == 2 {
+                let (na, nb) = (lpins[0].net_id, lpins[1].net_id);
+                if ground_net_ids.contains(&na) && nb != 0 && !ground_net_ids.contains(&nb) {
+                    resistor_to_gnd_nets.insert(nb);
+                } else if ground_net_ids.contains(&nb) && na != 0 && !ground_net_ids.contains(&na) {
+                    resistor_to_gnd_nets.insert(na);
+                }
+            }
+        }
+
         // Group passively connected Power nets (Fuse, low-Ohm R/Kelvin shunt <= 10 Ohm,
-        // or Power-to-Power Inductor/Ferrite) so downstream rails don't receive redundant
-        // stiff ideal VoltageSources that bypass upstream passive stages.
+        // Power-to-Power Inductor/Ferrite, or passively-biased series Power<->Power pass MOSFET)
+        // so downstream rails don't receive redundant stiff ideal VoltageSources.
         let power_net_ids: HashSet<u32> = project
             .nets
             .iter()
@@ -370,6 +403,44 @@ impl BoundaryConditions {
                 .collect::<String>()
                 .to_ascii_uppercase();
             let sym = fp.symbol_lib_id.as_deref().unwrap_or("").to_ascii_lowercase();
+            let val_low = fp.value.to_ascii_lowercase();
+
+            // Bridge passively-biased series Power<->Power pass MOSFETs (e.g. reverse-polarity
+            // protection PMOS Q1/Q2 whose gate pulls to GND via resistor R1), while keeping
+            // active MCU-controlled switches (e.g. Q7/Q8) independent.
+            if pfx == "Q"
+                || sym.contains("transistor_fet")
+                || sym.contains("pmos")
+                || sym.contains("nmos")
+            {
+                let lpins = fp.logical_pins(&project.pads);
+                let mut p_nets: Vec<u32> = Vec::new();
+                let mut gate_pulled_to_gnd = false;
+                for lp in &lpins {
+                    if power_net_ids.contains(&lp.net_id) {
+                        if !p_nets.contains(&lp.net_id) {
+                            p_nets.push(lp.net_id);
+                        }
+                    } else if resistor_to_gnd_nets.contains(&lp.net_id) {
+                        gate_pulled_to_gnd = true;
+                    }
+                }
+                let forced_on = fp
+                    .properties
+                    .get("Sim.State")
+                    .or_else(|| fp.properties.get("sim.state"))
+                    .is_some_and(|s| matches!(s.trim().to_ascii_uppercase().as_str(), "ON" | "CLOSED" | "1"));
+                let is_pmos = sym.contains("pmos")
+                    || val_low.contains("pmos")
+                    || val_low.contains("p-ch")
+                    || val_low.contains("ao3401")
+                    || val_low.contains("aon6411");
+                if p_nets.len() == 2 && (forced_on || (is_pmos && gate_pulled_to_gnd)) {
+                    uf_union(p_nets[0], p_nets[1]);
+                }
+                continue;
+            }
+
             let is_fuse = pfx == "F" || sym.contains(":fuse") || sym.contains("polyfuse");
             let is_ind_fb = pfx == "L"
                 || pfx == "FB"
@@ -406,19 +477,21 @@ impl BoundaryConditions {
             }
         }
 
-        // Elect one primary feed net per passively connected power cluster.
+        // Elect one primary feed net AND one terminal load net per passively connected power cluster.
         let mut clusters: HashMap<u32, Vec<u32>> = HashMap::new();
         for &nid in &power_net_ids {
             let root = uf_find(nid, &mut uf_parent);
             clusters.entry(root).or_default().push(nid);
         }
         let mut primary_power_nets: HashSet<u32> = HashSet::new();
+        let mut load_power_nets: HashSet<u32> = HashSet::new();
         for members in clusters.values() {
             if members.len() == 1 {
                 primary_power_nets.insert(members[0]);
+                load_power_nets.insert(members[0]);
                 continue;
             }
-            let best = members.iter().copied().max_by_key(|&nid| {
+            let best_src = members.iter().copied().max_by_key(|&nid| {
                 let nname = project.net_name(nid).to_ascii_uppercase();
                 let base = nname.rsplit('/').next().unwrap_or(&nname);
                 let net_pads: Vec<&Pad> = project.pads.iter().filter(|p| p.net_id == nid).collect();
@@ -461,8 +534,37 @@ impl BoundaryConditions {
                     std::cmp::Reverse(nid),
                 )
             });
-            if let Some(pid) = best {
+            if let Some(pid) = best_src {
                 primary_power_nets.insert(pid);
+            }
+            let best_load = members.iter().copied().max_by_key(|&nid| {
+                let nname = project.net_name(nid).to_ascii_uppercase();
+                let base = nname.rsplit('/').next().unwrap_or(&nname);
+                let net_pads: Vec<&Pad> = project.pads.iter().filter(|p| p.net_id == nid).collect();
+                let has_out_conn = net_pads
+                    .iter()
+                    .any(|p| pad_is_routed(project, p) && is_output_connector(p.footprint_id));
+                let is_downstream_name = base.contains("SENSED")
+                    || base.contains("FUSED")
+                    || base.contains("FILT")
+                    || base.contains("POST");
+                let not_primary = best_src != Some(nid);
+                let max_area_key = net_pads
+                    .iter()
+                    .filter(|p| pad_is_routed(project, p))
+                    .map(|p| (pad_area_mm2(p) * 100.0) as i64)
+                    .max()
+                    .unwrap_or(0);
+                (
+                    has_out_conn as u8,
+                    is_downstream_name as u8,
+                    not_primary as u8,
+                    max_area_key,
+                    std::cmp::Reverse(nid),
+                )
+            });
+            if let Some(lid) = best_load {
+                load_power_nets.insert(lid);
             }
         }
 
@@ -667,7 +769,9 @@ impl BoundaryConditions {
                         });
                     }
 
-                    if let Some(ld_pad) = load_pad {
+                    if load_power_nets.contains(&net.id)
+                        && let Some(ld_pad) = load_pad
+                    {
                         let return_pad_id = find_return_gnd_pad(ld_pad.footprint_id, ld_pad.id);
                         current_loads.push(CurrentLoad {
                             name: format!("{} Load", net.name),
