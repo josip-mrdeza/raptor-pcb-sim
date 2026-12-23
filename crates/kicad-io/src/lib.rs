@@ -11,7 +11,7 @@ mod tests;
 
 pub use pcb_parser::{parse_kicad_pcb_file, parse_kicad_pcb_str};
 pub use sch_parser::{
-    SchematicDoc, SchematicSymbol, discover_and_load_schematics_for_pcb,
+    LibSymbolMeta, SchematicDoc, SchematicSymbol, discover_and_load_schematics_for_pcb,
     merge_schematic_into_pcb, parse_kicad_sch_file, parse_kicad_sch_str,
 };
 pub use sexpr::{ParseError, SExpr, parse_sexpr};

@@ -89,9 +89,10 @@ struct CompState {
     i_cap: f64,
     i_ind: f64,
     v_ind: f64,
-    /// Junction voltage from previous NR iteration for `pnjlim`.
+    /// Internal junction voltage from previous NR iteration (warm-start for `solve_diode_with_rs`).
     vd_nr: f64,
     vd_rev_nr: f64,
+    vd_multi: Vec<f64>,
 }
 
 /// Per-`CopperBranch` RL reactive state carried across timesteps (Norton companion, zero extra rows).
@@ -110,30 +111,12 @@ impl Default for CompState {
             v_ind: 0.0,
             vd_nr: 0.0,
             vd_rev_nr: 0.0,
+            vd_multi: Vec::new(),
         }
     }
 }
 
-/// SPICE `pnjlim` diode junction voltage step limiter preventing Newton overflow in `exp(v/nVt)`.
-#[inline]
-fn pnjlim(v_new: f64, v_old: f64, v_te: f64, v_crit: f64) -> f64 {
-    if v_new > v_crit && (v_new - v_old).abs() > 2.0 * v_te {
-        if v_old > 0.0 {
-            let arg = 1.0 + (v_new - v_old) / v_te;
-            if arg > 0.0 {
-                v_old + v_te * arg.ln()
-            } else {
-                v_crit
-            }
-        } else {
-            v_te * (v_new / v_te).max(1e-12).ln()
-        }
-    } else {
-        v_new
-    }
-}
-
-/// Evaluates Shockley diode `(current_a, conductance_s)` at junction voltage `v_j`.
+/// Evaluates Shockley diode `(current_a, conductance_s)` at internal junction voltage `v_j`.
 #[inline]
 fn diode_eval(v_j: f64, is_a: f64, n_ideality: f64) -> (f64, f64) {
     let v_te = (n_ideality * VT_300K).max(0.01);
@@ -150,6 +133,73 @@ fn diode_eval(v_j: f64, is_a: f64, n_ideality: f64) -> (f64, f64) {
         let g = (is_a * e / v_te).max(GMIN);
         (i, g)
     }
+}
+
+/// Solves `v_j + r_series * i_d(v_j) = v_term` for internal junction voltage `v_j` using
+/// strictly monotonic safeguarded Newton-bisection.
+/// Returns `(v_j, i_term, g_eff)` where `i_term = i_d(v_j)` and `g_eff = g_d / (1 + r_series * g_d)`.
+fn solve_diode_with_rs(
+    v_term: f64,
+    v_j_init: f64,
+    is_a: f64,
+    n_ideality: f64,
+    r_series: f64,
+) -> (f64, f64, f64) {
+    let rs = r_series.max(1e-6);
+    let v_te = (n_ideality * VT_300K).max(0.01);
+
+    if v_term <= 0.0 {
+        let mut v_j = v_term;
+        for _ in 0..2 {
+            let (i_d, g_d) = diode_eval(v_j, is_a, n_ideality);
+            let f = v_j + rs * i_d - v_term;
+            let df = 1.0 + rs * g_d;
+            v_j -= f / df;
+        }
+        let (i_d, g_d) = diode_eval(v_j, is_a, n_ideality);
+        let g_eff = g_d / (1.0 + rs * g_d);
+        return (v_j, i_d, g_eff);
+    }
+
+    let mut lo = 0.0f64;
+    let mut hi = v_term;
+    let v_hi_exp = v_te * (1.0 + v_term / (rs * is_a.max(1e-30))).ln();
+    if v_hi_exp > 0.0 && v_hi_exp < hi {
+        let f_exp = v_hi_exp + rs * diode_eval(v_hi_exp, is_a, n_ideality).0 - v_term;
+        if f_exp >= 0.0 {
+            hi = v_hi_exp;
+        }
+    }
+
+    let mut v_j = if v_j_init > lo && v_j_init < hi {
+        v_j_init
+    } else {
+        0.5 * (lo + hi)
+    };
+
+    for _ in 0..32 {
+        let (i_d, g_d) = diode_eval(v_j, is_a, n_ideality);
+        let f = v_j + rs * i_d - v_term;
+        if f.abs() <= 1e-12 * (1.0 + v_term.abs()) || (hi - lo) <= 1e-13 {
+            break;
+        }
+        if f > 0.0 {
+            hi = v_j;
+        } else {
+            lo = v_j;
+        }
+        let df = 1.0 + rs * g_d;
+        let cand = v_j - f / df;
+        v_j = if cand > lo && cand < hi {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+
+    let (i_d, g_d) = diode_eval(v_j, is_a, n_ideality);
+    let g_eff = g_d / (1.0 + rs * g_d);
+    (v_j, i_d, g_eff)
 }
 
 /// Evaluates smooth MOSFET gate-controlled channel conductance `G_ds`.
@@ -364,8 +414,18 @@ pub fn solve_transient_mna(
                     let vp = node_v(&x_cur, ld.node_pos);
                     let vr = node_v(&x_cur, ld.node_ret);
                     let dv = vp - vr;
-                    let scale = (dv / 0.05).clamp(-10.0, 10.0).tanh().max(0.0);
-                    stamp_i(&mut rhs, ld.node_pos, ld.node_ret, i_nom * scale);
+                    if dv > 0.0 {
+                        let v_knee = 0.05;
+                        let u = (dv / v_knee).min(10.0);
+                        let th = u.tanh();
+                        let i_val = i_nom * th;
+                        let g_sink = (i_nom / v_knee) * (1.0 - th * th);
+                        let i_eq = i_val - g_sink * dv;
+                        if g_sink > 0.0 {
+                            stamp_g(&mut mat, ld.node_pos, ld.node_ret, g_sink);
+                        }
+                        stamp_i(&mut rhs, ld.node_pos, ld.node_ret, i_eq);
+                    }
                 }
             }
 
@@ -461,39 +521,67 @@ pub fn solve_transient_mna(
                         let na = comp.pins[0].node;
                         let nb = comp.pins[1].node;
                         let v_ab = node_v(&x_cur, na) - node_v(&x_cur, nb);
-                        let v_te = (n_ideality * VT_300K).max(0.01);
-                        let v_crit = v_te * (v_te / (std::f64::consts::SQRT_2 * is_a)).max(1.0).ln();
 
-                        let mut stamp_junction = |va_b: f64, vd_old: f64, sign: f64| -> f64 {
-                            let vd = if iter == 0 {
-                                vd_old
-                            } else {
-                                pnjlim(va_b, vd_old, v_te, v_crit)
-                            };
-                            let (i_d, g_d) = diode_eval(vd, is_a, n_ideality);
-                            let g_eff = g_d / (1.0 + g_d * r_series);
-                            let i_eq = (i_d - g_d * vd) / (1.0 + g_d * r_series);
+                        let mut stamp_junction = |v_dir: f64, v_offset: f64, vd_old: f64, sign: f64| -> f64 {
+                            let v_term = v_dir - v_offset;
+                            let (vj, i_term, g_eff) =
+                                solve_diode_with_rs(v_term, vd_old, is_a, n_ideality, r_series);
+                            let i_eq = i_term - g_eff * v_dir;
                             stamp_g(&mut mat, na, nb, g_eff);
                             if sign > 0.0 {
                                 stamp_i(&mut rhs, na, nb, i_eq);
                             } else {
                                 stamp_i(&mut rhs, nb, na, i_eq);
                             }
-                            vd
+                            vj
                         };
 
                         if bidirectional {
                             let vb = v_br.unwrap_or(33.0);
-                            cur_states[ci].vd_nr = stamp_junction(v_ab - vb, cur_states[ci].vd_nr, 1.0);
+                            cur_states[ci].vd_nr =
+                                stamp_junction(v_ab, vb, cur_states[ci].vd_nr, 1.0);
                             cur_states[ci].vd_rev_nr =
-                                stamp_junction(-v_ab - vb, cur_states[ci].vd_rev_nr, -1.0);
+                                stamp_junction(-v_ab, vb, cur_states[ci].vd_rev_nr, -1.0);
                         } else {
-                            cur_states[ci].vd_nr = stamp_junction(v_ab, cur_states[ci].vd_nr, 1.0);
+                            cur_states[ci].vd_nr =
+                                stamp_junction(v_ab, 0.0, cur_states[ci].vd_nr, 1.0);
                             if let Some(vb) = v_br {
-                                let v_rev = -v_ab - vb;
                                 cur_states[ci].vd_rev_nr =
-                                    stamp_junction(v_rev, cur_states[ci].vd_rev_nr, -1.0);
+                                    stamp_junction(-v_ab, vb, cur_states[ci].vd_rev_nr, -1.0);
                             }
+                        }
+                    }
+                    ExtractedKind::MultiDiode {
+                        is_a,
+                        n_ideality,
+                        r_series,
+                        common_pin_idx,
+                        common_is_cathode,
+                    } => {
+                        if cur_states[ci].vd_multi.len() != comp.pins.len() {
+                            cur_states[ci].vd_multi.resize(comp.pins.len(), 0.0);
+                        }
+                        for pi in 0..comp.pins.len() {
+                            if pi == common_pin_idx {
+                                continue;
+                            }
+                            let (na, nb) = if common_is_cathode {
+                                (comp.pins[pi].node, comp.pins[common_pin_idx].node)
+                            } else {
+                                (comp.pins[common_pin_idx].node, comp.pins[pi].node)
+                            };
+                            let v_ab = node_v(&x_cur, na) - node_v(&x_cur, nb);
+                            let (vj, i_term, g_eff) = solve_diode_with_rs(
+                                v_ab,
+                                cur_states[ci].vd_multi[pi],
+                                is_a,
+                                n_ideality,
+                                r_series,
+                            );
+                            let i_eq = i_term - g_eff * v_ab;
+                            stamp_g(&mut mat, na, nb, g_eff);
+                            stamp_i(&mut rhs, na, nb, i_eq);
+                            cur_states[ci].vd_multi[pi] = vj;
                         }
                     }
                     ExtractedKind::Mosfet {
@@ -511,26 +599,44 @@ pub fn solve_transient_mna(
                         // Very high gate input resistance
                         stamp_g(&mut mat, ng, ns, 1e-8);
                         let v_gs = node_v(&x_cur, ng) - node_v(&x_cur, ns);
+                        let v_ds = node_v(&x_cur, nd) - node_v(&x_cur, ns);
                         let g_ch = mosfet_channel_g(v_gs, is_pmos, rds_on, v_th, force_state);
                         stamp_g(&mut mat, nd, ns, g_ch);
+                        if force_state.is_none() {
+                            let g_on = 1.0 / rds_on.max(1e-3);
+                            let g_off = 1e-7;
+                            let v_eff = if is_pmos { -v_gs } else { v_gs };
+                            let u = ((v_eff - v_th) / 0.35).clamp(-20.0, 20.0);
+                            let th = u.tanh();
+                            let ds_dvgs =
+                                (if is_pmos { -1.0 } else { 1.0 }) * 0.5 * (1.0 - th * th) / 0.35;
+                            let gm = (g_on - g_off) * ds_dvgs * v_ds;
+                            if gm.abs() > 1e-12 {
+                                if nd > 0 && ng > 0 {
+                                    mat.add(nd - 1, ng - 1, gm);
+                                }
+                                if nd > 0 && ns > 0 {
+                                    mat.add(nd - 1, ns - 1, -gm);
+                                }
+                                if ns > 0 && ng > 0 {
+                                    mat.add(ns - 1, ng - 1, -gm);
+                                }
+                                if ns > 0 {
+                                    mat.add(ns - 1, ns - 1, gm);
+                                }
+                                stamp_i(&mut rhs, nd, ns, -gm * v_gs);
+                            }
+                        }
 
                         // Body diode (S -> D for NMOS, D -> S for PMOS)
                         let (ba, bc) = if is_pmos { (nd, ns) } else { (ns, nd) };
                         let v_bd = node_v(&x_cur, ba) - node_v(&x_cur, bc);
-                        let is_b = 1e-10;
-                        let v_te = 1.3 * VT_300K;
-                        let v_crit = v_te * (v_te / (std::f64::consts::SQRT_2 * is_b)).max(1.0).ln();
-                        let vd = if iter == 0 {
-                            cur_states[ci].vd_nr
-                        } else {
-                            pnjlim(v_bd, cur_states[ci].vd_nr, v_te, v_crit)
-                        };
-                        let (i_d, g_d) = diode_eval(vd, is_b, 1.3);
-                        let g_eff = g_d / (1.0 + g_d * 0.05);
-                        let i_eq = (i_d - g_d * vd) / (1.0 + g_d * 0.05);
+                        let (vj, i_term, g_eff) =
+                            solve_diode_with_rs(v_bd, cur_states[ci].vd_nr, 1e-10, 1.3, 0.05);
+                        let i_eq = i_term - g_eff * v_bd;
                         stamp_g(&mut mat, ba, bc, g_eff);
                         stamp_i(&mut rhs, ba, bc, i_eq);
-                        cur_states[ci].vd_nr = vd;
+                        cur_states[ci].vd_nr = vj;
                     }
                 }
             }
@@ -548,7 +654,13 @@ pub fn solve_transient_mna(
                 .skip(num_nodes)
                 .map(|(n, o)| (n - o).abs())
                 .fold(0.0f64, f64::max);
-            x_cur = x_new;
+            if iter >= 10 && max_dv > 0.05 {
+                for (o, n) in x_cur.iter_mut().zip(x_new.iter()) {
+                    *o += 0.5 * (*n - *o);
+                }
+            } else {
+                x_cur = x_new;
+            }
 
             if max_dv < NR_VOLT_TOL && max_di < NR_CURR_TOL && iter >= 1 {
                 // Commit reactive element states.
@@ -936,6 +1048,19 @@ pub fn solve_transient_mna(
         let (p_sum, t_sum) = comp_p_accum[ci];
         let p_avg = if t_sum > 0.0 { p_sum / t_sum } else { 0.0 };
         component_power_w.insert(comp.footprint_id, p_avg.max(0.0) as f32);
+
+        if matches!(comp.kind, ExtractedKind::Diode { .. }) {
+            let i_settled = pin_currents.first().copied().unwrap_or(0.0);
+            if i_settled.abs() > 10.0 {
+                let v_ab = nv(comp.pins[0].node) - nv(comp.pins[1].node);
+                warnings.push(format!(
+                    "Diode/TVS '{}' is conducting {:.2} A steady-state (V_ab={:.2} V) — verify polarity or unidirectional vs. bidirectional part selection.",
+                    comp.reference,
+                    i_settled.abs(),
+                    v_ab
+                ));
+            }
+        }
     }
 
     let mut pad_voltages_v = HashMap::with_capacity(circuit.pad_to_node.len());
@@ -1025,21 +1150,52 @@ fn compute_component_pin_currents(
             bidirectional,
         } => {
             let v_ab = nv(comp.pins[0].node) - nv(comp.pins[1].node);
-            let mut i_tot = 0.0;
-            if bidirectional {
-                let (i1, _) = diode_eval(st.vd_nr, is_a, n_ideality);
-                let (i2, _) = diode_eval(st.vd_rev_nr, is_a, n_ideality);
-                i_tot += i1 - i2;
+            let i_tot = if bidirectional {
+                let vb = v_br.unwrap_or(33.0);
+                let i1 = solve_diode_with_rs(v_ab - vb, st.vd_nr, is_a, n_ideality, r_series).1;
+                let i2 = solve_diode_with_rs(-v_ab - vb, st.vd_rev_nr, is_a, n_ideality, r_series).1;
+                i1 - i2
             } else {
-                let (i1, _) = diode_eval(st.vd_nr, is_a, n_ideality);
-                i_tot += i1;
-                if v_br.is_some() {
-                    let (i2, _) = diode_eval(st.vd_rev_nr, is_a, n_ideality);
-                    i_tot -= i2;
+                let mut i = solve_diode_with_rs(v_ab, st.vd_nr, is_a, n_ideality, r_series).1;
+                if let Some(vb) = v_br {
+                    i -= solve_diode_with_rs(-v_ab - vb, st.vd_rev_nr, is_a, n_ideality, r_series).1;
+                }
+                i
+            };
+            let p = (v_ab * i_tot).abs();
+            (vec![i_tot, -i_tot], p)
+        }
+        ExtractedKind::MultiDiode {
+            is_a,
+            n_ideality,
+            r_series,
+            common_pin_idx,
+            common_is_cathode,
+        } => {
+            let mut out = vec![0.0; comp.pins.len()];
+            let mut p_tot = 0.0;
+            for pi in 0..comp.pins.len() {
+                if pi == common_pin_idx {
+                    continue;
+                }
+                let (na, nb) = if common_is_cathode {
+                    (comp.pins[pi].node, comp.pins[common_pin_idx].node)
+                } else {
+                    (comp.pins[common_pin_idx].node, comp.pins[pi].node)
+                };
+                let v_ab = nv(na) - nv(nb);
+                let v_init = st.vd_multi.get(pi).copied().unwrap_or(0.0);
+                let i_ch = solve_diode_with_rs(v_ab, v_init, is_a, n_ideality, r_series).1;
+                p_tot += (v_ab * i_ch).abs();
+                if common_is_cathode {
+                    out[pi] += i_ch;
+                    out[common_pin_idx] -= i_ch;
+                } else {
+                    out[common_pin_idx] += i_ch;
+                    out[pi] -= i_ch;
                 }
             }
-            let p = (v_ab * i_tot).abs() + i_tot * i_tot * r_series * 0.0;
-            (vec![i_tot, -i_tot], p)
+            (out, p_tot)
         }
         ExtractedKind::Mosfet {
             is_pmos,
@@ -1057,7 +1213,8 @@ fn compute_component_pin_currents(
             let v_ds = vd - vs;
             let g_ch = mosfet_channel_g(v_gs, is_pmos, rds_on, v_th, force_state);
             let i_ch = g_ch * v_ds;
-            let (i_bd, _) = diode_eval(st.vd_nr, 1e-10, 1.3);
+            let v_bd = if is_pmos { vd - vs } else { vs - vd };
+            let (_, i_bd, _) = solve_diode_with_rs(v_bd, st.vd_nr, 1e-10, 1.3, 0.05);
             let i_d = if is_pmos { i_ch + i_bd } else { i_ch - i_bd };
             let i_g = (vg - vs) * 1e-8;
             let mut out = vec![0.0; comp.pins.len()];
