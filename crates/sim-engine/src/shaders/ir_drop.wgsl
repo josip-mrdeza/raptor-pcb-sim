@@ -1,4 +1,6 @@
-// Race-free 2.5D Multi-Layer Red-Black SOR solver for DC IR Drop (KCL).
+// Race-free 2.5D Multi-Layer Red-Black residual SOR solver for DC IR Drop (KCL).
+// Binding 1 (`voltage`) holds the per-net perturbation u_i = V_i - V_ref(net_i) so zero-load
+// uniform copper stays bit-exact 0.0 without f32 rounding drift.
 // Dispatched twice per SOR iteration (parity = 0 for red, parity = 1 for black).
 
 struct Params {
@@ -18,7 +20,7 @@ struct ViaEntry {
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> voltage: array<f32>;
+@group(0) @binding(1) var<storage, read_write> voltage: array<f32>; // perturbation u = V - V_ref
 @group(0) @binding(2) var<storage, read> g_eff: array<f32>;        // sigma(T) * thickness [S]
 @group(0) @binding(3) var<storage, read> copper_mask: array<u32>;  // 1 = copper, 0 = empty
 @group(0) @binding(4) var<storage, read> net_id: array<u32>;
@@ -52,7 +54,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var sum_gv: f32 = injection_a[idx] * params.load_factor;
+    let u_old = voltage[idx];
+    var residual: f32 = injection_a[idx] * params.load_factor;
     var sum_g: f32 = 0.0;
 
     // -X neighbor
@@ -62,7 +65,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let g_n = g_eff[nb];
             let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
             sum_g += g_edge;
-            sum_gv += g_edge * voltage[nb];
+            residual += g_edge * (voltage[nb] - u_old);
         }
     }
     // +X neighbor
@@ -72,7 +75,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let g_n = g_eff[nb];
             let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
             sum_g += g_edge;
-            sum_gv += g_edge * voltage[nb];
+            residual += g_edge * (voltage[nb] - u_old);
         }
     }
     // -Y neighbor
@@ -82,7 +85,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let g_n = g_eff[nb];
             let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
             sum_g += g_edge;
-            sum_gv += g_edge * voltage[nb];
+            residual += g_edge * (voltage[nb] - u_old);
         }
     }
     // +Y neighbor
@@ -92,7 +95,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let g_n = g_eff[nb];
             let g_edge = (2.0 * g_c * g_n) / (g_c + g_n + 1e-30);
             sum_g += g_edge;
-            sum_gv += g_edge * voltage[nb];
+            residual += g_edge * (voltage[nb] - u_old);
         }
     }
 
@@ -103,13 +106,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let entry = via_entries[v_start + k];
         if (net_id[entry.neighbor] == my_net) {
             sum_g += entry.g_elec;
-            sum_gv += entry.g_elec * voltage[entry.neighbor];
+            residual += entry.g_elec * (voltage[entry.neighbor] - u_old);
         }
     }
 
     if (sum_g > 1e-30) {
-        let v_gs = sum_gv / sum_g;
-        let v_old = voltage[idx];
-        voltage[idx] = v_old + params.omega * (v_gs - v_old);
+        voltage[idx] = u_old + params.omega * (residual / sum_g);
     }
 }
